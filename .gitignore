@@ -2,11 +2,23 @@
 .build/
 .swiftpm/
 build/
+DerivedData/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
-DerivedData/
 
-# macOS clutter
+# Packaged binaries & installers (upload to GitHub Releases instead)
+*.app/
+*.dmg
+*.dylib
+*.icns
+*.iconset/
+
+# macOS & editor clutter
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
 *.swp
 *~
+.vscode/
+.idea/
