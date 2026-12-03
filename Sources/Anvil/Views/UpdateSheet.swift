@@ -1,10 +1,11 @@
 import SwiftUI
+import AppKit
 
 struct UpdateSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
-    private var installableCount: Int {
+    private var installableComponentCount: Int {
         appState.availableUpdates.filter(\.isInstallable).count
     }
 
@@ -21,12 +22,16 @@ struct UpdateSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if appState.isCheckingUpdates || appState.isInstallingUpdates {
+                if appState.isCheckingUpdates || appState.isInstallingUpdates || appState.isUpdatingApp {
                     ProgressView()
                         .controlSize(.small)
                 }
             }
 
+            // Anvil Application Self-Update Card
+            anvilAppUpdateCard
+
+            // Engines & Graphics Layers List
             if appState.isCheckingUpdates && appState.availableUpdates.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
@@ -34,7 +39,7 @@ struct UpdateSheet: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 190)
+                .frame(maxWidth: .infinity, minHeight: 160)
                 .background(AnvilTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AnvilTheme.subtleBorder))
             } else {
@@ -51,7 +56,7 @@ struct UpdateSheet: View {
                     .background(AnvilTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AnvilTheme.subtleBorder))
                 }
-                .frame(maxHeight: 330)
+                .frame(maxHeight: 280)
             }
 
             // Footer
@@ -61,7 +66,7 @@ struct UpdateSheet: View {
                 } label: {
                     Label("Check Again", systemImage: "arrow.clockwise")
                 }
-                .disabled(appState.isCheckingUpdates || appState.isInstallingUpdates)
+                .disabled(appState.isCheckingUpdates || appState.isInstallingUpdates || appState.isUpdatingApp)
 
                 Spacer()
 
@@ -70,26 +75,25 @@ struct UpdateSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                if installableCount > 0 {
+                if installableComponentCount > 0 {
                     Button {
                         appState.installAllAvailableUpdates()
                     } label: {
                         Label(
                             appState.isInstallingUpdates
                                 ? "Installing…"
-                                : "Install All (\(installableCount))",
+                                : "Update Layers (\(installableComponentCount))",
                             systemImage: "arrow.down.circle.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AnvilTheme.ember)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(appState.isInstallingUpdates || appState.isCheckingUpdates)
+                    .disabled(appState.isInstallingUpdates || appState.isCheckingUpdates || appState.isUpdatingApp)
                 }
             }
         }
         .padding(24)
-        .frame(width: 590)
+        .frame(width: 600)
         .onAppear {
             if appState.availableUpdates.isEmpty && !appState.isCheckingUpdates {
                 appState.checkForUpdates(openSheet: false)
@@ -97,17 +101,101 @@ struct UpdateSheet: View {
         }
     }
 
+    private var anvilAppUpdateCard: some View {
+        let currentVer = AppSelfUpdater.shared.currentAppVersion
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                AnvilMarkView(size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("Anvil App")
+                            .font(.callout.weight(.semibold))
+                        if let update = appState.appUpdate {
+                            versionBadge(current: "v\(currentVer)", latest: "v\(update.version)", hasUpdate: true)
+                        } else {
+                            Text("v\(currentVer)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(appState.appUpdate != nil
+                         ? "Downloads the latest GitHub release and replaces Anvil.app in place."
+                         : "Up to date (checked github.com/\(AppSelfUpdater.repoOwner)/\(AppSelfUpdater.repoName))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 10)
+
+                if let update = appState.appUpdate {
+                    if appState.isUpdatingApp {
+                        HStack(spacing: 6) {
+                            if let p = appState.appUpdateProgress {
+                                ProgressView(value: p)
+                                    .tint(AnvilTheme.ember)
+                                    .frame(width: 72)
+                                Text("\(Int(p * 100))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    } else {
+                        Button("Notes") {
+                            NSWorkspace.shared.open(update.releasePageURL)
+                        }
+                        .controlSize(.small)
+
+                        Button("Update & Relaunch") {
+                            appState.installAppUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AnvilTheme.ember)
+                        .controlSize(.small)
+                        .keyboardShortcut(.defaultAction)
+                    }
+                } else {
+                    Text("Current")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if let update = appState.appUpdate, !update.releaseNotes.isEmpty {
+                Text(update.releaseNotes)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .padding(.leading, 44)
+            }
+        }
+        .padding(14)
+        .background(
+            appState.appUpdate != nil ? AnvilTheme.ember.opacity(0.08) : AnvilTheme.surfaceCard,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(appState.appUpdate != nil ? AnvilTheme.ember.opacity(0.28) : AnvilTheme.subtleBorder)
+        )
+    }
+
     private var statusSubtitle: String {
+        if appState.isUpdatingApp {
+            return appState.appUpdateStatus.isEmpty ? "Updating Anvil…" : appState.appUpdateStatus
+        }
         if appState.isCheckingUpdates {
-            return "Checking Wine engines, DXMT, DXVK, Winetricks, and Apple GPTK…"
+            return "Checking Anvil app, Wine engines, DXMT, DXVK, Winetricks, and Apple GPTK…"
         }
         if appState.isInstallingUpdates {
-            return "Installing selected updates…"
+            return "Installing engine and layer updates…"
         }
-        if installableCount > 0 {
-            return "\(installableCount) update\(installableCount == 1 ? "" : "s") ready to install."
+        let total = installableComponentCount + (appState.appUpdate != nil ? 1 : 0)
+        if total > 0 {
+            return "\(total) update\(total == 1 ? "" : "s") ready to install."
         }
-        return "Engines and graphics layers are up to date."
+        return "Anvil, engines, and graphics layers are up to date."
     }
 
     private func updateRow(_ item: ComponentUpdateItem) -> some View {
@@ -188,7 +276,7 @@ struct UpdateSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(AnvilTheme.ember)
             .controlSize(.small)
-            .disabled(appState.isInstallingUpdates)
+            .disabled(appState.isInstallingUpdates || appState.isUpdatingApp)
         case .manualCheck:
             Button(appState.isWatchingDownloadsForGPTK ? "Watching…" : "Check Apple") {
                 appState.startGuidedGPTKDownload()
@@ -199,7 +287,7 @@ struct UpdateSheet: View {
                 appState.installSingleUpdate(item.id)
             }
             .controlSize(.small)
-            .disabled(appState.isInstallingUpdates)
+            .disabled(appState.isInstallingUpdates || appState.isUpdatingApp)
         }
     }
 

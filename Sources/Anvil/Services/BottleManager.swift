@@ -205,7 +205,7 @@ final class BottleManager {
         )
     }
 
-    /// Pre-warms a bottle's cached `.anvil-engine` shim and persistent `wineserver -p180` in the background
+    /// Pre-warms a bottle's cached `.anvil-engine-<backend>` shim and persistent `wineserver -p180` in the background
     /// so clicking Play skips cold-starting Wine's prefix server (saves 3–6 seconds per launch).
     func prewarmBottle(
         _ bottle: Bottle,
@@ -214,8 +214,18 @@ final class BottleManager {
     ) {
         guard FileManager.default.fileExists(atPath: bottle.driveCURL.path) else { return }
         DispatchQueue.global(qos: .utility).async {
+            // Preserve the bottle's already-staged backend when set to Auto so pre-warming
+            // never flips DXMT ↔ D3DMetal before the user clicks Play on a game!
+            var prewarmBackend = bottle.graphicsBackend
+            if bottle.graphicsBackend == .auto,
+               let data = try? Data(contentsOf: bottle.deployedLayerManifestURL),
+               let manifest = try? JSONDecoder().decode(DeployedLayerManifest.self, from: data),
+               GraphicsLayerManager.shared.isBackendAvailable(manifest.backend) {
+                prewarmBackend = manifest.backend
+            }
+
             guard let runtime = try? GraphicsLayerManager.shared.prepareBottleRuntime(
-                bottle.graphicsBackend,
+                prewarmBackend,
                 for: bottle,
                 engine: engine,
                 log: { _, _ in }
@@ -410,7 +420,16 @@ final class BottleManager {
 
     func killWineServer(bottle: Bottle, engine: InstalledEngine, settings: AppSettings, log: @escaping @Sendable (LogLevel, String) -> Void) async {
         let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
-        let isoServer = bottle.isolatedEngineURL.appendingPathComponent("bin/wineserver").path
+        let activeBackend: GraphicsBackend = {
+            if let data = try? Data(contentsOf: bottle.deployedLayerManifestURL),
+               let manifest = try? JSONDecoder().decode(DeployedLayerManifest.self, from: data) {
+                return manifest.backend
+            }
+            return GraphicsLayerManager.shared.resolveBackend(bottle.graphicsBackend, forEngine: engine)
+        }()
+        let isoServer = GraphicsLayerManager.shared
+            .isolatedEngineURL(for: bottle, backend: activeBackend)
+            .appendingPathComponent("bin/wineserver").path
         let serverBin = FileManager.default.isExecutableFile(atPath: isoServer) ? isoServer : engine.wineserverPath
         log(.warning, "Terminating all Wine processes in '\(bottle.name)'…")
         _ = try? await ShellRunner.shared.run(

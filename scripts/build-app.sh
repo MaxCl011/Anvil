@@ -7,8 +7,21 @@ APP_BUNDLE="$BUILD_DIR/Anvil.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+VERSION_FILE="$ROOT_DIR/VERSION"
 
-echo "🔨 Building Anvil (release)..."
+if [[ -n "${1:-}" ]]; then
+  APP_VERSION="${1#v}"
+  APP_VERSION="${APP_VERSION#V}"
+  printf '%s\n' "$APP_VERSION" > "$VERSION_FILE"
+elif [[ -f "$VERSION_FILE" ]]; then
+  APP_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+  APP_VERSION="${APP_VERSION#v}"
+else
+  APP_VERSION="1.0.0"
+  printf '%s\n' "$APP_VERSION" > "$VERSION_FILE"
+fi
+
+echo "🔨 Building Anvil v${APP_VERSION} (release)..."
 cd "$ROOT_DIR"
 swift build -c release
 
@@ -23,7 +36,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Anvil"
 
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -45,9 +58,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

@@ -73,6 +73,11 @@ final class AppState: ObservableObject {
     @Published var availableUpdates: [ComponentUpdateItem] = []
     @Published var isCheckingUpdates = false
     @Published var isInstallingUpdates = false
+    @Published var appUpdate: AppReleaseUpdate? = nil
+    @Published var isDismissedAppUpdateBanner = false
+    @Published var isUpdatingApp = false
+    @Published var appUpdateProgress: Double? = nil
+    @Published var appUpdateStatus: String = ""
     @Published var setupSteps: [SetupStepState] = []
     @Published var isRunningAutoSetup = false
     @Published var detectedGPTKDMG: URL?
@@ -116,6 +121,9 @@ final class AppState: ObservableObject {
         if let selected = selectedBottle {
             prewarmBottle(selected)
         }
+
+        // Silently check GitHub Releases for a newer Anvil app version on startup
+        checkForAppUpdateOnStartup()
 
         // First-launch auto-bootstrap: if core Wine / DXMT / DXVK / Winetricks are missing, auto-install them!
         let needsCoreSetup = engines.isEmpty
@@ -583,7 +591,55 @@ final class AppState: ObservableObject {
     // MARK: - Check for Updates & Install Updates
 
     var pendingUpdateCount: Int {
-        availableUpdates.filter(\.isInstallable).count
+        availableUpdates.filter(\.isInstallable).count + (appUpdate != nil ? 1 : 0)
+    }
+
+    func checkForAppUpdateOnStartup() {
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if let found = await AppSelfUpdater.shared.checkForAppUpdate() {
+                appUpdate = found
+                isDismissedAppUpdateBanner = false
+                appendLog(source: "Updates", level: .info, message: "Anvil \(found.version) is available on GitHub Releases.")
+            }
+        }
+    }
+
+    func installAppUpdate() {
+        guard let update = appUpdate, !isUpdatingApp else { return }
+        isUpdatingApp = true
+        appUpdateProgress = 0.0
+        appUpdateStatus = "Starting download…"
+        let taskID = beginTask(title: "Updating Anvil to \(update.version)", detail: "Downloading \(update.assetName)…")
+
+        Task {
+            do {
+                try await AppSelfUpdater.shared.downloadAndPrepareInPlaceUpdate(
+                    update,
+                    progress: { detail, frac in
+                        Task { @MainActor in
+                            self.appUpdateStatus = detail
+                            self.appUpdateProgress = frac
+                            self.updateTask(id: taskID, detail: detail, progress: frac)
+                        }
+                    },
+                    log: { level, msg in
+                        Task { @MainActor in self.appendLog(source: "Updates", level: level, message: msg) }
+                    }
+                )
+                endTask(id: taskID)
+                // Give helper script a brief beat, then terminate cleanly so it replaces Anvil.app and relaunches
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                NSApp.terminate(nil)
+            } catch {
+                endTask(id: taskID)
+                isUpdatingApp = false
+                appUpdateProgress = nil
+                appUpdateStatus = ""
+                appendLog(source: "Updates", level: .stderr, message: "App update failed: \(error.localizedDescription)")
+                alertError = "Could not update Anvil: \(error.localizedDescription)"
+            }
+        }
     }
 
     func checkForUpdates(openSheet: Bool = true) {
@@ -593,19 +649,28 @@ final class AppState: ObservableObject {
         guard !isCheckingUpdates else { return }
         isCheckingUpdates = true
         refreshDetectedGPTKDMG()
-        appendLog(source: "Updates", level: .info, message: "Checking for Wine, DXMT, DXVK, Winetricks, and GPTK updates…")
+        appendLog(source: "Updates", level: .info, message: "Checking for Anvil app, Wine, DXMT, DXVK, Winetricks, and GPTK updates…")
 
         let currentEngines = engines
         let currentLayers = layers
         Task {
             defer { isCheckingUpdates = false }
-            let items = await UpdateManager.shared.checkAllUpdates(engines: currentEngines, layers: currentLayers)
+            async let appCheck = AppSelfUpdater.shared.checkForAppUpdate()
+            async let componentCheck = UpdateManager.shared.checkAllUpdates(engines: currentEngines, layers: currentLayers)
+
+            let foundApp = await appCheck
+            let items = await componentCheck
+
+            appUpdate = foundApp
+            if foundApp != nil {
+                isDismissedAppUpdateBanner = false
+            }
             availableUpdates = items
-            let count = items.filter(\.isInstallable).count
+            let count = items.filter(\.isInstallable).count + (foundApp != nil ? 1 : 0)
             appendLog(
                 source: "Updates",
                 level: count > 0 ? .info : .success,
-                message: count > 0 ? "Found \(count) available update(s)." : "All engines and graphics layers are up to date."
+                message: count > 0 ? "Found \(count) available update(s)." : "Anvil, engines, and graphics layers are up to date."
             )
         }
     }

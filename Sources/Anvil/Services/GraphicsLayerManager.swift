@@ -9,6 +9,7 @@ struct DeployedLayerManifest: Codable {
     var metalFXEnabled: Bool?
     var deployedSystem32Files: [String]
     var deployedSyswow64Files: [String]
+    var deployedSystem32Sizes: [String: UInt64]?
 }
 
 /// Legacy manifest format used before per-bottle isolation; kept solely to restore stock files on existing engines.
@@ -409,37 +410,76 @@ final class GraphicsLayerManager {
             }
         }()
         let wineBinName = engine.wineBinaryURL.lastPathComponent
-        let cachedIsoRoot = bottle.isolatedEngineURL
+        let cachedIsoRoot = isolatedEngineURL(for: bottle, backend: backend)
         let cachedWineBin = cachedIsoRoot.appendingPathComponent("bin/\(wineBinName)").path
         let cachedWineserver = cachedIsoRoot.appendingPathComponent("bin/wineserver").path
+        let cachedWineLoader = cachedIsoRoot.appendingPathComponent("lib/wine/x86_64-unix/wine").path
 
-        var reuseExistingStage = false
+        var reuseIsolatedTree = false
+        var reuseStagedDLLs = false
+
+        let shimIntact = fm.isExecutableFile(atPath: cachedWineBin)
+            && fm.isExecutableFile(atPath: cachedWineserver)
+            && (!fm.fileExists(atPath: engine.wineRootURL.appendingPathComponent("lib/wine/x86_64-unix/wine").path)
+                || fm.isExecutableFile(atPath: cachedWineLoader))
+
         if let oldData = try? Data(contentsOf: bottle.deployedLayerManifestURL),
            let old = try? JSONDecoder().decode(DeployedLayerManifest.self, from: oldData) {
-            let matchesConfig = old.backend == backend
-                && old.engineID == engine.id
+            let matchesEngine = old.engineID == engine.id
                 && old.engineWineRootPath == engine.wineRootPath
                 && old.layerVersionStamp == versionStamp
+            let matchesConfig = matchesEngine
+                && old.backend == backend
                 && old.metalFXEnabled == bottle.metalFX
-            let shimIntact = fm.isExecutableFile(atPath: cachedWineBin)
-                && fm.isExecutableFile(atPath: cachedWineserver)
-            let dllsIntact = old.deployedSystem32Files.allSatisfy {
-                fm.fileExists(atPath: bottle.system32URL.appendingPathComponent($0).path)
+
+            if matchesEngine && shimIntact {
+                // Verify the cached tree belongs to this engine/version via a lightweight stamp file inside the tree
+                let stampPath = cachedIsoRoot.appendingPathComponent(".anvil-tree-stamp").path
+                let expectedStamp = "\(engine.id.uuidString)|\(engine.wineRootPath)|\(versionStamp)"
+                if (try? String(contentsOfFile: stampPath, encoding: .utf8)) == expectedStamp {
+                    reuseIsolatedTree = true
+                }
             }
-            if matchesConfig && shimIntact && dllsIntact {
-                reuseExistingStage = true
+
+            if matchesConfig && reuseIsolatedTree {
+                // Verify Wine (e.g. wineboot --update) didn't overwrite our staged DLLs with stock WineD3D
+                let expectedSizes = old.deployedSystem32Sizes ?? [:]
+                let dllsIntact = !expectedSizes.isEmpty && old.deployedSystem32Files.allSatisfy { fileName in
+                    let p = bottle.system32URL.appendingPathComponent(fileName).path
+                    guard let attrs = try? fm.attributesOfItem(atPath: p),
+                          let actualSize = attrs[.size] as? UInt64 else { return false }
+                    if let expected = expectedSizes[fileName] {
+                        return actualSize == expected
+                    }
+                    return true
+                }
+                if dllsIntact {
+                    reuseStagedDLLs = true
+                }
             } else if !matchesConfig {
                 cleanDeployedDLLs(old, in: bottle, engine: engine)
                 try? fm.removeItem(at: bottle.deployedLayerManifestURL)
             }
+        } else if shimIntact {
+            let stampPath = cachedIsoRoot.appendingPathComponent(".anvil-tree-stamp").path
+            let expectedStamp = "\(engine.id.uuidString)|\(engine.wineRootPath)|\(versionStamp)"
+            if (try? String(contentsOfFile: stampPath, encoding: .utf8)) == expectedStamp {
+                reuseIsolatedTree = true
+            }
         }
 
-        // 2. Build isolated per-bottle `.anvil-engine` symlink tree only when changed/missing
+        // 2. Build isolated per-bottle `.anvil-engine-<backend>` tree only when missing or engine/layer changed
         let isolatedRoot: URL
-        if reuseExistingStage {
+        if reuseIsolatedTree {
             isolatedRoot = cachedIsoRoot
         } else {
-            isolatedRoot = try buildIsolatedEngineTree(for: bottle, engine: engine, backend: backend)
+            isolatedRoot = try buildIsolatedEngineTree(
+                for: bottle,
+                engine: engine,
+                backend: backend,
+                destinationURL: cachedIsoRoot,
+                stamp: "\(engine.id.uuidString)|\(engine.wineRootPath)|\(versionStamp)"
+            )
         }
         let wineBinaryPath = isolatedRoot.appendingPathComponent("bin/\(wineBinName)").path
         let wineserverPath = isolatedRoot.appendingPathComponent("bin/wineserver").path
@@ -451,7 +491,7 @@ final class GraphicsLayerManager {
         switch backend {
         case .d3dmetal where isD3DMetalInstalled:
             let d3dmWin64 = AnvilPaths.d3dmetalDir.appendingPathComponent("lib/wine/x86_64-windows")
-            if !reuseExistingStage {
+            if !reuseStagedDLLs {
                 deployedSys32 = copyDLLs(from: d3dmWin64, to: bottle.system32URL)
             }
 
@@ -459,6 +499,9 @@ final class GraphicsLayerManager {
             let isoLib = isolatedRoot.appendingPathComponent("lib").path
             let engineParent = engine.wineRootURL.deletingLastPathComponent().path
             env["DYLD_FALLBACK_LIBRARY_PATH"] = "\(extDir):\(isoLib):\(engineParent):\(AnvilPaths.sharedFrameworksDir.path):/usr/lib"
+
+            // Force native staged D3DMetal DLLs so Wine never silently falls back to WineD3D
+            var overrides = "d3d11,d3d12,d3d12core,dxgi=n,b"
 
             // Verified D3DMetal 4.0 env vars
             if bottle.enableMetal4 {
@@ -479,7 +522,7 @@ final class GraphicsLayerManager {
                 env["D3DM_ENABLE_METALFX"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
                 env["D3DM_NVNGX_PATH"] = isolatedRoot.appendingPathComponent("lib/wine/x86_64-windows").path
-                if !reuseExistingStage {
+                if !reuseStagedDLLs {
                     // Expose nvngx-on-metalfx.dll as nvngx.dll & _nvngx.dll in system32 for Streamline / DLSS discovery
                     let nvngxSrc = d3dmWin64.appendingPathComponent("nvngx-on-metalfx.dll")
                     if fm.fileExists(atPath: nvngxSrc.path) {
@@ -492,15 +535,19 @@ final class GraphicsLayerManager {
                         }
                     }
                 }
-                env["WINEDLLOVERRIDES"] = "nvapi64,nvngx,_nvngx=n,b"
+                overrides += ";nvapi64,nvngx,_nvngx=n,b"
                 log(.info, "DLSS → MetalFX Upscaling & Frame Generation active (D3DM_ENABLE_METALFX=1, NVAPI + NGX staged)")
             }
+            env["WINEDLLOVERRIDES"] = overrides
 
         case .dxmt where isDXMTInstalled:
-            if !reuseExistingStage {
+            if !reuseStagedDLLs {
                 deployedSys32 = copyDLLs(from: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows"), to: bottle.system32URL)
                 deployedWow64 = copyDLLs(from: AnvilPaths.dxmtDir.appendingPathComponent("i386-windows"), to: bottle.syswow64URL)
             }
+
+            // CRITICAL: Force Wine to load DXMT's native Metal DLLs instead of falling back to stock WineD3D!
+            var overrides = "d3d11,d3d10core,dxgi,winemetal=n,b"
 
             // Persistent per-bottle DXMT Metal shader cache (eliminates "Failed to set Metal cache path")
             try? fm.createDirectory(at: bottle.dxmtCacheURL, withIntermediateDirectories: true)
@@ -513,8 +560,10 @@ final class GraphicsLayerManager {
                 // non-DLSS games remain untouched at their default native rendering.
                 env["DXMT_ENABLE_NVEXT"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
+                overrides += ";nvapi64,nvngx=n,b"
                 log(.info, "DLSS extension enabled for DXMT (DXMT_ENABLE_NVEXT=1 — native DLSS games only)")
             }
+            env["WINEDLLOVERRIDES"] = overrides
             if bottle.maxFPS > 0 {
                 dxmtConfigParts.append("d3d11.preferredMaxFrameRate=\(bottle.maxFPS)")
             }
@@ -523,7 +572,7 @@ final class GraphicsLayerManager {
             }
 
         case .dxvk where isDXVKInstalled:
-            if !reuseExistingStage {
+            if !reuseStagedDLLs {
                 let src64 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64").path)
                     ? AnvilPaths.dxvkDir.appendingPathComponent("x64") : AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows")
                 let src32 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x32").path)
@@ -545,7 +594,15 @@ final class GraphicsLayerManager {
             break
         }
 
-        if !reuseExistingStage {
+        if !reuseStagedDLLs {
+            var sizes: [String: UInt64] = [:]
+            for fileName in deployedSys32 {
+                let p = bottle.system32URL.appendingPathComponent(fileName).path
+                if let attrs = try? fm.attributesOfItem(atPath: p),
+                   let sz = attrs[.size] as? UInt64 {
+                    sizes[fileName] = sz
+                }
+            }
             let manifest = DeployedLayerManifest(
                 backend: backend,
                 engineID: engine.id,
@@ -553,7 +610,8 @@ final class GraphicsLayerManager {
                 layerVersionStamp: versionStamp,
                 metalFXEnabled: bottle.metalFX,
                 deployedSystem32Files: deployedSys32,
-                deployedSyswow64Files: deployedWow64
+                deployedSyswow64Files: deployedWow64,
+                deployedSystem32Sizes: sizes
             )
             if let data = try? JSONEncoder().encode(manifest) {
                 try? data.write(to: bottle.deployedLayerManifestURL, options: .atomic)
@@ -569,14 +627,24 @@ final class GraphicsLayerManager {
         )
     }
 
-    /// Creates `<bottle>/.anvil-engine/` as a lightweight symlink mirror of `engine.wineRootURL`,
+    func isolatedEngineURL(for bottle: Bottle, backend: GraphicsBackend) -> URL {
+        bottle.url.appendingPathComponent(".anvil-engine-\(backend.rawValue)", isDirectory: true)
+    }
+
+    /// Creates `<bottle>/.anvil-engine-<backend>/` as a lightweight symlink mirror of `engine.wineRootURL`,
     /// overriding only the bottle's selected graphics backend DLLs & Unix `.so` / frameworks.
-    private func buildIsolatedEngineTree(for bottle: Bottle, engine: InstalledEngine, backend: GraphicsBackend) throws -> URL {
+    private func buildIsolatedEngineTree(
+        for bottle: Bottle,
+        engine: InstalledEngine,
+        backend: GraphicsBackend,
+        destinationURL: URL,
+        stamp: String
+    ) throws -> URL {
         let fm = FileManager.default
-        let isoRoot = bottle.isolatedEngineURL
+        let isoRoot = destinationURL
         let stockRoot = engine.wineRootURL
 
-        // Rebuild cleanly (takes ~2ms since everything is symlinks)
+        // Rebuild cleanly
         if fm.fileExists(atPath: isoRoot.path) {
             try fm.removeItem(at: isoRoot)
         }
@@ -647,14 +715,19 @@ final class GraphicsLayerManager {
             if isDir && (name == "x86_64-windows" || name == "i386-windows" || name == "x86_64-unix") {
                 try fm.createDirectory(at: dstSub, withIntermediateDirectories: true)
                 let files = (try? fm.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)) ?? []
+                let hardLinkUnixFiles: Set<String> = [
+                    "ntdll.so", "wine", "wine64", "wine-preloader", "wine64-preloader"
+                ]
                 for file in files {
                     let dstFile = dstSub.appendingPathComponent(file.lastPathComponent)
-                    if name == "x86_64-unix" && file.lastPathComponent == "ntdll.so" {
-                        // Hard-link ntdll.so (0 extra bytes on APFS) so dladdr() anchors dll_dir inside `.anvil-engine/`
+                    if name == "x86_64-unix" && hardLinkUnixFiles.contains(file.lastPathComponent) {
+                        // APFS hard-link loader binaries & ntdll.so (0 extra bytes) so realpath(argv[0]) and dladdr()
+                        // anchor Wine strictly inside `.anvil-engine-<backend>/` on WineCX 26.3+ and all engines!
+                        let resolvedSource = file.resolvingSymlinksInPath()
                         do {
-                            try fm.linkItem(at: file, to: dstFile)
+                            try fm.linkItem(at: resolvedSource, to: dstFile)
                         } catch {
-                            try? fm.copyItem(at: file, to: dstFile)
+                            try? fm.copyItem(at: resolvedSource, to: dstFile)
                         }
                     } else {
                         try? fm.createSymbolicLink(at: dstFile, withDestinationURL: file)
@@ -689,6 +762,11 @@ final class GraphicsLayerManager {
             }
         }
 
+        try? stamp.write(
+            to: isoRoot.appendingPathComponent(".anvil-tree-stamp"),
+            atomically: true,
+            encoding: .utf8
+        )
         return isoRoot
     }
 

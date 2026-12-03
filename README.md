@@ -1,41 +1,172 @@
-# Anvil
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Anvil — Native macOS Windows gaming manager built on Wine and Apple Metal">
+</p>
 
-**Anvil** is a free, native macOS (Swift + SwiftUI) Windows gaming & app compatibility manager built on the same open-source Wine and DirectX-to-Metal translation stack used by CrossOver.
+<h1 align="center">Anvil</h1>
 
-## Features
+<p align="center">
+  A free, native macOS alternative to CrossOver for running Windows games and apps on Apple Silicon.<br>
+  Built in Swift &amp; SwiftUI on top of open-source Wine, DXMT, DXVK, and Apple's D3DMetal.
+</p>
 
-- **Self-Contained Engine Manager** — Download open-source Wine engines directly into `~/Library/Application Support/Anvil/Engines/`:
-  - **WineCX 24 (CrossOver Base)** via `Sikarugir-App/Engines`
-  - **Sikarugir Wine 11.0** (modern WoW64 + msync)
-  - **GPTK 3.0 Wine** via `Gcenx/game-porting-toolkit`
-  - **Wine Staging** via `Gcenx/macOS_Wine_builds`
-  - Import any local Wine `.app` bundle or root folder
-- **Full Graphics Translation Stack**:
-  - **DXMT** (`3Shain/dxmt`) — DirectX 10/11 → Apple Metal
-  - **DXVK + MoltenVK** (`Gcenx/DXVK-macOS`) — DirectX 9–11 → Vulkan → Metal
-  - **D3DMetal (Apple Game Porting Toolkit)** — 1-click **Import GPTK DMG** flow (keeps Apple's proprietary binaries legally user-supplied)
-  - **WineD3D** — Built-in fallback for legacy DirectX titles
-- **CrossOver-Grade Performance Toggles**:
-  - `MSync` / `ESync` synchronization
-  - `ROSETTA_ADVERTISE_AVX=1` (AVX/AVX2 for modern AAA games)
-  - Metal Performance HUD (`MTL_HUD_ENABLED=1`) & MetalFX upscaling
-  - High-Resolution / Retina mode & Windows 10/11 version switching
-- **One-Click Game Launchers**: Steam, Epic Games Launcher, Battle.net, EA App, Ubisoft Connect, and GOG Galaxy
-- **Built-in Winetricks UI**: Curated gaming runtimes (`vcrun2022`, `d3dcompiler_47`, `faudio`, `mf`, `dotnet48`, etc.) + custom verbs
-- **Per-Game Launch Profiles & Live Console**: Custom arguments, environment variables, per-game graphics backend overrides, and real-time Wine/Metal logs
+<p align="center">
+  <a href="https://github.com/MaxCl011/Anvil/releases/latest">
+    <img alt="Latest Release" src="https://img.shields.io/github/v/release/MaxCl011/Anvil?label=release&color=E6691F&style=flat">
+  </a>
+  <img alt="Apple Silicon M1+" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-282B33?style=flat">
+  <img alt="macOS 14 or newer" src="https://img.shields.io/badge/macOS-14%2B-0071E3?style=flat">
+  <img alt="SwiftUI Native" src="https://img.shields.io/badge/Swift-SwiftUI-F05138?style=flat">
+  <img alt="DirectX 9 to 12 via Metal" src="https://img.shields.io/badge/DirectX%209--12-Apple%20Metal-2EA44F?style=flat">
+</p>
 
-## Quick Start
+<p align="center">
+  <a href="https://github.com/MaxCl011/Anvil/releases/latest">Download DMG</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#what-anvil-does">Features</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#graphics-translation-stack">Graphics Layers</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#migrating-from-crossover">Migrate from CrossOver</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#building-from-source">Build from Source</a>
+</p>
+
+<p align="center">
+  <img src="Resources/LauncherIcons/steam.png" width="32" height="32" alt="Steam">&nbsp;&nbsp;
+  <img src="Resources/LauncherIcons/epic.png" width="32" height="32" alt="Epic Games">&nbsp;&nbsp;
+  <img src="Resources/LauncherIcons/battlenet.png" width="32" height="32" alt="Battle.net">&nbsp;&nbsp;
+  <img src="Resources/LauncherIcons/ea.png" width="32" height="32" alt="EA App">&nbsp;&nbsp;
+  <img src="Resources/LauncherIcons/ubisoft.png" width="32" height="32" alt="Ubisoft Connect">&nbsp;&nbsp;
+  <img src="Resources/LauncherIcons/gog.png" width="32" height="32" alt="GOG Galaxy">
+</p>
+
+> [!NOTE]
+> **Apple D3DMetal is user-supplied.** Anvil does not redistribute Apple's proprietary Game Porting Toolkit binaries. During setup (or in **Engines & Layers**), click **Download from Apple** — Anvil watches `~/Downloads` and automatically extracts and installs D3DMetal the moment your `.dmg` finishes downloading.
+
+> [!IMPORTANT]
+> **Kernel-level anti-cheat games** (such as Valorant, Fortnite, Call of Duty: Warzone, or titles using EA Javelin / Vanguard / BattlEye kernel drivers) cannot run under Wine on macOS. Single-player, co-op, and user-mode multiplayer titles work great.
+
+---
+
+## What Anvil does
+
+Anvil automates the entire Wine + Metal gaming stack into a clean, native macOS app with zero terminal commands required.
+
+| Capability | What it does |
+| --- | --- |
+| **Guided first-run setup** | Automatically downloads and verifies **WineCX 26.3** (CrossOver 26.3 patches), **DXMT**, **DXVK**, and **Winetricks**, streamlines Apple **D3DMetal** import, and drops you straight into one-click game launchers. |
+| **Per-bottle graphics isolation** | Builds lightweight APFS hard-linked `.anvil-engine-<backend>` shims per bottle so one bottle can run **D3DMetal** while another runs **DXMT** simultaneously — without mutating shared Wine engines. |
+| **Normal &amp; Advanced modes** | **Normal mode** puts everyday toggles (Graphics Layer, MSync, DLSS, Metal 4, DXR, FPS Overlay, High-DPI, FPS Limit) in a CrossOver-style right sidebar. **Advanced mode** exposes the full translation pipeline, `winecfg`, `regedit`, environment variables, diagnostics, and live logs. |
+| **Fast warm launches** | Pre-warms bottle shims and keeps a persistent `wineserver` hot in RAM, disables redundant Wine menu builders, caches DXMT/DXVK shaders per bottle, and tracks live game state (`Play` &rarr; `Launching…` &rarr; `Quit`). |
+| **Zero-copy CrossOver migration** | Physically moves existing CrossOver bottles into Anvil using APFS instant moves (0 extra disk space), links `drive_c/users/crossover` so all game saves carry over, and imports `cxbottle.conf` settings and `.lnk` shortcuts. |
+| **Native macOS polish** | Extracts embedded Windows `.exe` icons (up to 256&times;256), automatically wraps opaque square game icons into native **macOS squircles in the Dock** via `libAnvilDockIcon.dylib` (while preserving transparent icons), and includes a built-in GitHub Releases self-updater. |
+
+---
+
+## Graphics translation stack
+
+Each bottle defaults to **Auto**, which picks the best installed translation layer per game using engine compatibility, curated game profiles, and executable directory inspection — or you can switch layers in one click.
+
+| Layer | DirectX API | Best for | Source |
+| --- | --- | --- | --- |
+| **Auto** | Smart Metal selection | Everyday play — picks DXMT for Unity/DX11, D3DMetal for DX12/AAA, DXVK for older DX9–11 | Built-in |
+| **D3DMetal** | DirectX 11 &amp; 12 &rarr; Metal | Modern DX12 titles, **DLSS &rarr; MetalFX** upscaling &amp; Frame Gen, Metal 4, DXR | Apple Game Porting Toolkit (user DMG) |
+| **DXMT** | DirectX 10 &amp; 11 &rarr; Metal | Fast, low-overhead Metal translation for DX11 &amp; Unity titles with persistent shader cache | [`3Shain/dxmt`](https://github.com/3Shain/dxmt) |
+| **DXVK + MoltenVK** | DirectX 9–11 &rarr; Vulkan &rarr; Metal | Older DirectX 9–11 games with async shader compilation and state cache | [`Gcenx/DXVK-macOS`](https://github.com/Gcenx/DXVK-macOS) |
+| **WineD3D** | Legacy OpenGL / Built-in | Older DirectX 7–9 applications | Bundled in Wine |
+
+### Bottle sidebar settings
+
+| Toggle | Under the hood | What it does |
+| --- | --- | --- |
+| **Graphics Layer** | Per-bottle shim + `WINEDLLOVERRIDES` | Switches between `Auto`, `D3DMetal`, `DXMT`, `DXVK`, and `WineD3D`. |
+| **MSync** | `WINEMSYNC=1` | Uses Mach semaphores for Windows thread sync (higher FPS, lower CPU overhead). |
+| **DLSS** | `D3DM_ENABLE_METALFX=1` / `DXMT_ENABLE_NVEXT=1` | Exposes native DLSS &amp; Frame Generation in games that support it via MetalFX. Non-DLSS games stay at default. |
+| **Metal 4** | `D3DM_MTL4=1` | Enables Apple's Metal 4 pipeline optimizations in D3DMetal. |
+| **Ray Tracing (DXR)** | `D3DM_SUPPORT_DXR=1` | Enables hardware DirectX Raytracing on Apple M3, M4, and M5 GPUs. |
+| **FPS Overlay** | `MTL_HUD_ENABLED=1` / `DXVK_HUD` | Shows Apple's Metal Performance HUD (FPS, frame time, GPU/RAM stats). |
+| **High-DPI** | `RetinaMode=y` | Renders Windows apps at native Mac Retina resolution. |
+| **FPS Limit** | `D3DM_MAX_FPS` / `DXMT_CONFIG` / `DXVK_FRAME_RATE` | Caps frame rate across D3DMetal, DXMT, and DXVK for steadier pacing and lower thermals. |
+
+---
+
+## Migrating from CrossOver
+
+Already have games installed in CrossOver? Open **Setup** or **Anvil &rarr; Settings &rarr; Migrate from CrossOver…**:
+
+1. Anvil scans `~/Library/Application Support/CrossOver/Bottles/` and lists every bottle with its detected settings and shortcuts.
+2. Selected bottles are **physically moved** into `~/Library/Application Support/Anvil/Bottles/` on APFS — taking **0 extra storage** and keeping every installed game intact.
+3. Because CrossOver stores Windows saves under `drive_c/users/crossover/` while standard Wine uses your macOS username, Anvil automatically symlinks `drive_c/users/<you>` &rarr; `crossover` so every save file carries over.
+4. Bottle settings from `cxbottle.conf` / `user.reg` and desktop/Start Menu `.lnk` shortcuts are imported automatically.
+
+---
+
+## Installing Anvil
+
+### From GitHub Releases (Recommended)
+
+1. Download the latest **`Anvil-<version>.dmg`** from [GitHub Releases](https://github.com/MaxCl011/Anvil/releases/latest).
+2. Open the `.dmg` and drag **Anvil** into **Applications**.
+3. On first launch, since release builds are ad-hoc signed, if macOS shows a quarantine warning run:
+   ```bash
+   xattr -cr /Applications/Anvil.app
+   ```
+   *(Or approve it once in **System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway**.)*
+4. Future releases update automatically in-place from inside Anvil (**Updates &rarr; Update &amp; Relaunch**) without triggering Gatekeeper again.
+
+### Requirements
+
+- **Apple Silicon Mac** (M1, M2, M3, M4, or M5)
+- **macOS 14 Sonoma** or newer (macOS 15+ / 26+ recommended for Metal 4 &amp; D3DMetal 4)
+- **Rosetta 2** (Anvil checks automatically and offers one-click install if missing)
+
+---
+
+## Building from source
+
+Requires Xcode Command Line Tools (`swift` and `clang`) on macOS 14+.
 
 ```bash
-chmod +x scripts/build-app.sh
+git clone https://github.com/MaxCl011/Anvil.git
+cd Anvil
+
+# Build Anvil.app (uses the version in VERSION)
 ./scripts/build-app.sh
 open build/Anvil.app
+
+# Build and package a styled drag-to-Applications DMG with a specific version
+./scripts/build-dmg.sh 1.0.1
 ```
 
-### Recommended First-Run Setup Inside Anvil
+Passing a version to `./scripts/build-dmg.sh 1.0.1` updates `VERSION`, stamps `Info.plist`, packages `build/Anvil-1.0.1.dmg`, and prints the SHA-256 and exact GitHub Release tag (`v1.0.1`) for in-app auto-updates.
 
-1. Open **Engines & Layers** in the sidebar.
-2. Click **Download** on **WineCX 24 (CrossOver Base)** (or **Sikarugir Wine 11.0**).
-3. Click **Install Latest DXMT** (for DirectX 10/11 games) and **Install DXVK** (for DX9–11 fallback).
-4. *(Optional for DirectX 12 AAA games)* Download Apple's free **Game Porting Toolkit** `.dmg` from Apple Developer and click **Import GPTK DMG…** to unlock **D3DMetal**.
-5. Go to **Game Launchers** and click **Install in New Bottle** on **Steam** (or press `⌘N` to create a custom bottle).
+---
+
+## Where things are
+
+| Path | What it holds |
+| --- | --- |
+| `Sources/Anvil/Models/` | Bottle, engine, graphics layer, launcher, and console data models |
+| `Sources/Anvil/Services/` | `BottleManager`, `GraphicsLayerManager`, `EngineManager`, `CrossOverMigrator`, `AppSelfUpdater`, `PEIconExtractor`, `GameProfileDatabase`, `UpdateManager`, `ShellRunner` |
+| `Sources/Anvil/Views/` | Native SwiftUI views — Normal Mode inspector, Advanced Mode tabs, guided setup wizard, update sheet, launch splash animation |
+| `Sources/AnvilDockIcon/` | Universal (`x86_64` + `arm64`) `libAnvilDockIcon.dylib` that renders opaque square Windows icons as native macOS squircles in the Dock |
+| `Resources/LauncherIcons/` | Bundled 128&times;128 PNG icons for Steam, Epic Games, Battle.net, EA App, Ubisoft Connect, and GOG Galaxy |
+| `scripts/build-app.sh` | Compiles Swift release binary, universal Dock icon dylib, programmatic `AppIcon.icns`, and signs `build/Anvil.app` |
+| `scripts/build-dmg.sh` | Generates the forged-slate DMG background and packages a compressed `UDZO` installer image |
+| `scripts/build-crossover-wine.sh` | Optional local compiler for CodeWeavers' public LGPL CrossOver Wine source tarballs |
+| `VERSION` | Single source of truth for the app bundle and DMG version |
+
+All runtime data (engines, graphics layers, bottles, shader caches, extracted icons, and settings) is stored in `~/Library/Application Support/Anvil/`.
+
+---
+
+## Acknowledgements &amp; legal
+
+Anvil stands on the shoulders of the open-source macOS Wine ecosystem:
+
+- **[WineHQ](https://www.winehq.org/)** &amp; **[CodeWeavers](https://www.codeweavers.com/crossover/source)** for Wine and published LGPL CrossOver Wine sources
+- **[`dappermint/winecx-gptk`](https://github.com/dappermint/winecx-gptk)**, **[`Sikarugir-App/Engines`](https://github.com/Sikarugir-App/Engines)**, and **[`Gcenx`](https://github.com/Gcenx)** for prebuilt macOS Wine engines and DXVK-macOS
+- **[`3Shain/dxmt`](https://github.com/3Shain/dxmt)** for Metal-native Direct3D 10/11 translation
+- **Apple** for Metal, Rosetta 2, and the Game Porting Toolkit
+
+Anvil is not affiliated with or endorsed by CodeWeavers, Valve, Epic Games, Blizzard, Electronic Arts, Ubisoft, GOG, Microsoft, or Apple. No proprietary game files or Apple D3DMetal binaries are distributed in this repository.

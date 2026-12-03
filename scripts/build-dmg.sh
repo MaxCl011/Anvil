@@ -6,12 +6,33 @@ BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/Anvil.app"
 
 SKIP_BUILD=false
-if [[ "${1:-}" == "--skip-build" ]]; then
-  SKIP_BUILD=true
-fi
+REQUESTED_VERSION=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build)
+      SKIP_BUILD=true
+      ;;
+    *)
+      if [[ -z "$REQUESTED_VERSION" ]]; then
+        REQUESTED_VERSION="${arg#v}"
+        REQUESTED_VERSION="${REQUESTED_VERSION#V}"
+      fi
+      ;;
+  esac
+done
 
 if [[ "$SKIP_BUILD" == "false" || ! -d "$APP_BUNDLE" ]]; then
-  "$ROOT_DIR/scripts/build-app.sh"
+  if [[ -n "$REQUESTED_VERSION" ]]; then
+    "$ROOT_DIR/scripts/build-app.sh" "$REQUESTED_VERSION"
+  else
+    "$ROOT_DIR/scripts/build-app.sh"
+  fi
+elif [[ -n "$REQUESTED_VERSION" ]]; then
+  printf '%s\n' "$REQUESTED_VERSION" > "$ROOT_DIR/VERSION"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $REQUESTED_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $REQUESTED_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
 fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "1.0.0")"
@@ -175,3 +196,4 @@ DMG_SIZE="$(du -h "$OUT_DMG" | awk '{print $1}')"
 SHA256="$(shasum -a 256 "$OUT_DMG" | awk '{print $1}')"
 echo "✅ Built $OUT_DMG ($DMG_SIZE)"
 echo "🔒 SHA-256: $SHA256"
+echo "🏷️  GitHub Release tag to use: v${VERSION}"

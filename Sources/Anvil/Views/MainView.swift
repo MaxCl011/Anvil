@@ -23,6 +23,9 @@ struct MainView: View {
                     if !appState.isRosettaInstalled {
                         rosettaWarningBanner
                     }
+                    if let appUpdate = appState.appUpdate, !appState.isDismissedAppUpdateBanner {
+                        appUpdateBanner(appUpdate)
+                    }
                     ActiveTasksBanner(tasks: appState.activeTasks)
                     detailContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -187,6 +190,60 @@ struct MainView: View {
         case nil:
             EnginesAndLayersView()
         }
+    }
+
+    private func appUpdateBanner(_ update: AppReleaseUpdate) -> some View {
+        HStack(spacing: 12) {
+            AnvilMarkView(size: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Anvil \(update.version) is available")
+                    .font(.callout.weight(.semibold))
+                Text(appState.isUpdatingApp
+                     ? (appState.appUpdateStatus.isEmpty ? "Downloading update…" : appState.appUpdateStatus)
+                     : "You're running \(AppSelfUpdater.shared.currentAppVersion). Update in place and relaunch automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+
+            if appState.isUpdatingApp {
+                if let progress = appState.appUpdateProgress {
+                    ProgressView(value: progress)
+                        .tint(AnvilTheme.ember)
+                        .frame(width: 110)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            } else {
+                Button("Details") {
+                    appState.showUpdateSheet = true
+                }
+                .controlSize(.small)
+
+                Button("Update & Relaunch") {
+                    appState.installAppUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AnvilTheme.ember)
+                .controlSize(.small)
+
+                Button {
+                    appState.isDismissedAppUpdateBanner = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(AnvilTheme.ember.opacity(0.09))
+        .overlay(Divider(), alignment: .bottom)
     }
 
     private var rosettaWarningBanner: some View {

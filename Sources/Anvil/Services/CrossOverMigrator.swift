@@ -517,7 +517,12 @@ final class CrossOverMigrator {
         if hasName { _ = readCountedString(data, offset: &offset, isUnicode: isUnicode) }
         if hasRelativePath { relativePath = readCountedString(data, offset: &offset, isUnicode: isUnicode) }
         if hasWorkingDir { _ = readCountedString(data, offset: &offset, isUnicode: isUnicode) }
-        if hasArguments { arguments = readCountedString(data, offset: &offset, isUnicode: isUnicode) ?? "" }
+        if hasArguments {
+            let rawArgs = readCountedString(data, offset: &offset, isUnicode: isUnicode) ?? ""
+            arguments = rawArgs
+                .replacingOccurrences(of: "\0", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
         if let target = localBasePath, target.lowercased().hasSuffix(".exe") {
             return ParsedLNK(targetPath: target, arguments: arguments)
