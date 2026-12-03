@@ -204,15 +204,29 @@ enum GameProfileDatabase {
             id: "steam-client",
             title: "Steam Client",
             exePatterns: ["steam.exe"],
-            recommendedBackend: .d3dmetal,
+            recommendedBackend: .dxmt,
             recommendedSync: .msync,
             recommendMetalFX: false,
-            recommendMetal4: true,
+            recommendMetal4: false,
             recommendAVX: true,
-            defaultArgs: "",
+            defaultArgs: "-cef-disable-gpu -cef-disable-gpu-compositing -no-cef-sandbox",
             extraEnv: [:],
             recommendedVerbs: [],
-            notes: "Uses D3DMetal on Wine 10 / CrossOver engines, or automatic CEF software mode on DXMT."
+            notes: "Runs on DXMT with CEF software compositing so Steam's UI renders reliably without GPU helper crashes."
+        ),
+        GameCompatProfile(
+            id: "epic-games-launcher",
+            title: "Epic Games Launcher",
+            exePatterns: ["epicgameslauncher.exe"],
+            recommendedBackend: .dxmt,
+            recommendedSync: .msync,
+            recommendMetalFX: false,
+            recommendMetal4: false,
+            recommendAVX: true,
+            defaultArgs: "-opengl",
+            extraEnv: [:],
+            recommendedVerbs: [],
+            notes: "Uses -opengl on DXMT to prevent UE4/CEF null-pointer GPU crashes on launch."
         )
     ]
 

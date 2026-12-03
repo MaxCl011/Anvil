@@ -518,7 +518,18 @@ final class GraphicsLayerManager {
             }
 
             // Real DLSS -> MetalFX Upscaling & Frame Generation bridge
-            if bottle.metalFX {
+            // Skip D3DM_ENABLE_METALFX on Chromium/CEF store launchers (e.g. steam.exe): on D3DMetal 4.0b3,
+            // D3DM_ENABLE_METALFX=1 crashes steamwebhelper's GPU process 3-6x and shuts Steam down after updating.
+            let isCEFStoreLauncher: Bool = {
+                guard let exePath = executablePath else { return false }
+                let lower = URL(fileURLWithPath: exePath).lastPathComponent.lowercased()
+                return [
+                    "steam.exe", "epicgameslauncher.exe", "eadesktop.exe",
+                    "ubisoftconnect.exe", "battle.net.exe", "battle.net launcher.exe", "galaxyclient.exe"
+                ].contains(lower)
+            }()
+
+            if bottle.metalFX && !isCEFStoreLauncher {
                 env["D3DM_ENABLE_METALFX"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
                 env["D3DM_NVNGX_PATH"] = isolatedRoot.appendingPathComponent("lib/wine/x86_64-windows").path
@@ -537,6 +548,8 @@ final class GraphicsLayerManager {
                 }
                 overrides += ";nvapi64,nvngx,_nvngx=n,b"
                 log(.info, "DLSS → MetalFX Upscaling & Frame Generation active (D3DM_ENABLE_METALFX=1, NVAPI + NGX staged)")
+            } else if bottle.metalFX && isCEFStoreLauncher {
+                log(.info, "Skipping D3DM_ENABLE_METALFX on store launcher UI to prevent CEF GPU process crashes.")
             }
             env["WINEDLLOVERRIDES"] = overrides
 

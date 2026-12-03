@@ -354,12 +354,20 @@ final class BottleManager {
             log(.info, "Matched Game Profile: \(matchedProfile.title) — \(matchedProfile.notes)")
         }
 
+        // If this is a Steam-DRM game installed inside steamapps/common/ (e.g. Geometry Dash),
+        // route the launch through `steam.exe -applaunch <appid>` so Steam authenticates DRM and opens the game cleanly.
+        let steamLaunch = resolveSteamAppLaunch(forExecutablePath: path, in: bottle)
+        let effectiveExecutablePath = steamLaunch?.steamExePath ?? path
+        if let steamLaunch {
+            log(.info, "Detected Steam-DRM game (AppID \(steamLaunch.appID)) — launching via Steam (-applaunch \(steamLaunch.appID)).")
+        }
+
         let activeBackend = program?.graphicsOverride ?? bottle.graphicsBackend
         let runtime = try GraphicsLayerManager.shared.prepareBottleRuntime(
             activeBackend,
             for: bottle,
             engine: engine,
-            executablePath: path,
+            executablePath: effectiveExecutablePath,
             log: log
         )
         let resolvedBackend = runtime.resolvedBackend
@@ -409,22 +417,39 @@ final class BottleManager {
             }
         }
 
-        let isMSI = path.lowercased().hasSuffix(".msi")
+        let isMSI = effectiveExecutablePath.lowercased().hasSuffix(".msi")
         var effectiveArgs = arguments
         if effectiveArgs.isEmpty, let matchedProfile, !matchedProfile.defaultArgs.isEmpty {
             effectiveArgs = Self.parseArguments(matchedProfile.defaultArgs)
         }
-        // On DXMT (without D3DMetal), Steam's CEF GPU compositing hits DXMT's unimplemented shared-surface path
-        if URL(fileURLWithPath: path).lastPathComponent.lowercased() == "steam.exe"
-            && resolvedBackend == .dxmt
-            && !effectiveArgs.contains(where: { $0.lowercased().contains("cef") }) {
-            effectiveArgs.append(contentsOf: ["-cef-disable-gpu", "-cef-disable-gpu-compositing", "-no-cef-sandbox"])
-        }
-        let wineArgs: [String] = isMSI
-            ? ["msiexec", "/i", path] + effectiveArgs
-            : [path] + effectiveArgs
 
-        let workDir = workingDirectory ?? URL(fileURLWithPath: path).deletingLastPathComponent()
+        if let steamLaunch {
+            var steamArgs: [String] = [
+                "-cef-disable-gpu",
+                "-cef-disable-gpu-compositing",
+                "-no-cef-sandbox",
+                "-applaunch",
+                steamLaunch.appID
+            ]
+            steamArgs.append(contentsOf: effectiveArgs)
+            effectiveArgs = steamArgs
+        } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "steam.exe" {
+            if !effectiveArgs.contains(where: { $0.lowercased().contains("cef") }) {
+                effectiveArgs.append(contentsOf: ["-cef-disable-gpu", "-cef-disable-gpu-compositing", "-no-cef-sandbox"])
+            }
+        } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "epicgameslauncher.exe" {
+            if !effectiveArgs.contains(where: { $0.lowercased() == "-opengl" || $0.lowercased().hasPrefix("-d3d") }) {
+                effectiveArgs.append("-opengl")
+            }
+        }
+
+        let wineArgs: [String] = isMSI
+            ? ["msiexec", "/i", effectiveExecutablePath] + effectiveArgs
+            : [effectiveExecutablePath] + effectiveArgs
+
+        let workDir = steamLaunch != nil
+            ? URL(fileURLWithPath: effectiveExecutablePath).deletingLastPathComponent()
+            : (workingDirectory ?? URL(fileURLWithPath: path).deletingLastPathComponent())
         let effectiveWorkDir = FileManager.default.fileExists(atPath: workDir.path) ? workDir : bottle.driveCURL
 
         // Keep wineserver warm for 3 minutes after exit so subsequent game launches are near-instant
@@ -629,6 +654,69 @@ final class BottleManager {
             }
         }
         return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// Detects whether an executable is a Steam-DRM game installed under `steamapps/common/`
+    /// and returns the bottle's `steam.exe` path + Steam AppID for `-applaunch <appid>`.
+    private func resolveSteamAppLaunch(forExecutablePath path: String, in bottle: Bottle) -> (steamExePath: String, appID: String)? {
+        let lowerPath = path.lowercased()
+        guard let commonRange = lowerPath.range(of: "/steamapps/common/") else { return nil }
+
+        let fm = FileManager.default
+        let exeURL = URL(fileURLWithPath: path)
+        let gameDir = exeURL.deletingLastPathComponent()
+        let entries = (try? fm.contentsOfDirectory(atPath: gameDir.path)) ?? []
+        let lowerEntries = Set(entries.map { $0.lowercased() })
+
+        // Only route through Steam if the game actually links Steamworks (`steam_api*.dll`)
+        guard lowerEntries.contains("steam_api.dll") || lowerEntries.contains("steam_api64.dll") else {
+            return nil
+        }
+
+        // Extract steamapps folder and the top-level installdir under steamapps/common/
+        let steamappsPath = String(path[..<commonRange.lowerBound]) + "/steamapps"
+        let afterCommon = String(path[commonRange.upperBound...])
+        guard let installDir = afterCommon.split(separator: "/").first.map(String.init),
+              !installDir.isEmpty else { return nil }
+
+        let steamappsURL = URL(fileURLWithPath: steamappsPath, isDirectory: true)
+        let steamDirURL = steamappsURL.deletingLastPathComponent()
+        let steamExeCandidates = [
+            steamDirURL.appendingPathComponent("steam.exe"),
+            bottle.driveCURL.appendingPathComponent("Program Files (x86)/Steam/steam.exe"),
+            bottle.driveCURL.appendingPathComponent("Program Files/Steam/steam.exe")
+        ]
+        guard let steamExe = steamExeCandidates.first(where: { fm.fileExists(atPath: $0.path) }) else {
+            return nil
+        }
+
+        guard let files = try? fm.contentsOfDirectory(at: steamappsURL, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        let installDirPattern = "\"installdir\"\\s+\"([^\"]+)\""
+        let appIDPattern = "\"appid\"\\s+\"([^\"]+)\""
+        guard let dirRegex = try? NSRegularExpression(pattern: installDirPattern, options: [.caseInsensitive]),
+              let idRegex = try? NSRegularExpression(pattern: appIDPattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+
+        for file in files where file.lastPathComponent.hasPrefix("appmanifest_") && file.pathExtension.lowercased() == "acf" {
+            guard let text = try? String(contentsOf: file, encoding: .utf8),
+                  let dirMatch = dirRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  dirMatch.numberOfRanges >= 2,
+                  let dirRange = Range(dirMatch.range(at: 1), in: text),
+                  String(text[dirRange]).caseInsensitiveCompare(installDir) == .orderedSame,
+                  let idMatch = idRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  idMatch.numberOfRanges >= 2,
+                  let idRange = Range(idMatch.range(at: 1), in: text) else {
+                continue
+            }
+            let appID = String(text[idRange])
+            if !appID.isEmpty {
+                return (steamExe.path, appID)
+            }
+        }
+        return nil
     }
 
     /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.
