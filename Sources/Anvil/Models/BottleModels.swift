@@ -206,6 +206,20 @@ struct Bottle: Identifiable, Codable, Hashable {
     }
 }
 
+enum InterfaceMode: String, Codable, CaseIterable, Identifiable {
+    case normal = "normal"
+    case advanced = "advanced"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .normal: return "Normal"
+        case .advanced: return "Advanced"
+        }
+    }
+}
+
 struct AppSettings: Codable {
     var defaultEngineID: UUID?
     var defaultGraphicsBackend: GraphicsBackend = .auto
@@ -213,4 +227,34 @@ struct AppSettings: Codable {
     var defaultSyncMode: SyncMode = .msync
     var wineDebugLevel: String = "-all"
     var autoOpenConsoleOnLaunch: Bool = false
+    var interfaceMode: InterfaceMode = .normal
+
+    init(
+        defaultEngineID: UUID? = nil,
+        defaultGraphicsBackend: GraphicsBackend = .auto,
+        defaultWindowsVersion: WindowsVersion = .win10,
+        defaultSyncMode: SyncMode = .msync,
+        wineDebugLevel: String = "-all",
+        autoOpenConsoleOnLaunch: Bool = false,
+        interfaceMode: InterfaceMode = .normal
+    ) {
+        self.defaultEngineID = defaultEngineID
+        self.defaultGraphicsBackend = defaultGraphicsBackend
+        self.defaultWindowsVersion = defaultWindowsVersion
+        self.defaultSyncMode = defaultSyncMode
+        self.wineDebugLevel = wineDebugLevel
+        self.autoOpenConsoleOnLaunch = autoOpenConsoleOnLaunch
+        self.interfaceMode = interfaceMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultEngineID = try c.decodeIfPresent(UUID.self, forKey: .defaultEngineID)
+        defaultGraphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .defaultGraphicsBackend) ?? .auto
+        defaultWindowsVersion = try c.decodeIfPresent(WindowsVersion.self, forKey: .defaultWindowsVersion) ?? .win10
+        defaultSyncMode = try c.decodeIfPresent(SyncMode.self, forKey: .defaultSyncMode) ?? .msync
+        wineDebugLevel = try c.decodeIfPresent(String.self, forKey: .wineDebugLevel) ?? "-all"
+        autoOpenConsoleOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoOpenConsoleOnLaunch) ?? false
+        interfaceMode = try c.decodeIfPresent(InterfaceMode.self, forKey: .interfaceMode) ?? .normal
+    }
 }

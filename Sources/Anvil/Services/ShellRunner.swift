@@ -77,6 +77,7 @@ final class ShellRunner {
         environment: [String: String]? = nil,
         workingDirectory: URL? = nil,
         useRosetta: Bool = false,
+        onSpawned: (@Sendable (Int32) -> Void)? = nil,
         onStdout: (@Sendable (String) -> Void)? = nil,
         onStderr: (@Sendable (String) -> Void)? = nil
     ) async throws -> CommandResult {
@@ -154,6 +155,7 @@ final class ShellRunner {
             do {
                 self.registerProcess(id: taskID, process: process)
                 try process.run()
+                onSpawned?(process.processIdentifier)
             } catch {
                 self.removeProcess(id: taskID)
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil

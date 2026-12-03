@@ -9,73 +9,136 @@ struct CreateBottleSheet: View {
     @State private var selectedEngineID: UUID?
     @State private var graphicsBackend: GraphicsBackend = .auto
     @State private var syncMode: SyncMode = .msync
+    @State private var showAdvanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                AnvilMarkView(size: 32)
+            HStack(spacing: 12) {
+                AnvilMarkView(size: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Create New Bottle")
+                    Text("New Bottle")
                         .font(.title3.weight(.semibold))
-                    Text("Each bottle is an isolated Windows C: drive with its own graphics and performance profile.")
+                    Text("Isolated Windows C: drive with its own graphics layer and settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
             if appState.engines.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("No Wine Engine Installed", systemImage: "exclamationmark.circle.fill")
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                        .font(.callout.weight(.semibold))
-                    Text("Install Wine Staging (macOS) or GPTK 3.0 Wine in Engines & Layers before creating a bottle.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Install a Wine engine first to create a bottle.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Quick Setup") {
+                        dismiss()
+                        appState.buildInitialSetupChecklist()
+                        appState.showSetupWizard = true
+                    }
+                    .controlSize(.small)
                 }
                 .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            Form {
-                TextField("Bottle Name", text: $name, prompt: Text("e.g. Steam Games, Cyberpunk 2077"))
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Name")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Bottle Name", text: $name, prompt: Text("Steam, Cyberpunk 2077, Indie Games…"))
+                        .textFieldStyle(.roundedBorder)
+                }
 
-                Picker("Windows Version", selection: $windowsVersion) {
-                    ForEach(WindowsVersion.allCases) { ver in
-                        Text(ver.displayName).tag(ver)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Graphics Layer")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        ForEach(GraphicsBackend.allCases) { backend in
+                            let selected = graphicsBackend == backend
+                            let available = GraphicsLayerManager.shared.isBackendAvailable(backend)
+                            Button {
+                                graphicsBackend = backend
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(backend.shortBadge)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(available ? backend.shortRole : "Not installed")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(available ? Color.secondary : Color.orange)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selected ? AnvilTheme.ember.opacity(0.12) : AnvilTheme.surfaceCard,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? AnvilTheme.ember : AnvilTheme.subtleBorder, lineWidth: selected ? 1.5 : 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
 
-                Picker("Wine Engine", selection: $selectedEngineID) {
-                    ForEach(appState.engines) { engine in
-                        Text("\(engine.name) (\(engine.version))").tag(Optional(engine.id))
-                    }
-                }
-                .disabled(appState.engines.isEmpty)
+                DisclosureGroup("Engine & Windows Options", isExpanded: $showAdvanced) {
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("Wine Engine")
+                                .font(.callout)
+                            Spacer()
+                            Picker("", selection: $selectedEngineID) {
+                                ForEach(appState.engines) { engine in
+                                    Text("\(engine.name) (\(engine.version))").tag(Optional(engine.id))
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 240)
+                            .disabled(appState.engines.isEmpty)
+                        }
 
-                Picker("Graphics Layer", selection: $graphicsBackend) {
-                    ForEach(GraphicsBackend.allCases) { backend in
-                        let available = GraphicsLayerManager.shared.isBackendAvailable(backend)
-                        Text(available ? backend.displayName : "\(backend.displayName) (Not installed yet)")
-                            .tag(backend)
-                    }
-                }
+                        HStack {
+                            Text("Windows Version")
+                                .font(.callout)
+                            Spacer()
+                            Picker("", selection: $windowsVersion) {
+                                ForEach(WindowsVersion.allCases) { ver in
+                                    Text(ver.displayName).tag(ver)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 240)
+                        }
 
-                Picker("Synchronization", selection: $syncMode) {
-                    ForEach(SyncMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
+                        HStack {
+                            Text("Sync Mode")
+                                .font(.callout)
+                            Spacer()
+                            Picker("", selection: $syncMode) {
+                                ForEach(SyncMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 240)
+                        }
                     }
+                    .padding(.top, 8)
                 }
+                .font(.callout.weight(.medium))
             }
-            .formStyle(.grouped)
+
+            Divider()
 
             HStack {
-                if appState.engines.isEmpty {
-                    Button("Open Engines & Layers") {
-                        appState.selection = .enginesAndLayers
-                        dismiss()
-                    }
-                }
                 Spacer()
                 Button("Cancel") {
                     dismiss()
@@ -101,8 +164,8 @@ struct CreateBottleSheet: View {
                 .disabled(appState.engines.isEmpty || selectedEngineID == nil)
             }
         }
-        .padding(20)
-        .frame(width: 480)
+        .padding(22)
+        .frame(width: 520)
         .onAppear {
             selectedEngineID = appState.defaultEngine?.id
             windowsVersion = appState.settings.defaultWindowsVersion

@@ -176,6 +176,22 @@ SWIFT
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
 
+if [[ -d "$ROOT_DIR/Resources/LauncherIcons" ]]; then
+  mkdir -p "$RESOURCES_DIR/LauncherIcons"
+  cp -R "$ROOT_DIR/Resources/LauncherIcons/"* "$RESOURCES_DIR/LauncherIcons/"
+fi
+
+if [[ -f "$ROOT_DIR/Sources/AnvilDockIcon/AnvilDockIcon.m" ]]; then
+  echo "🧩 Building universal libAnvilDockIcon.dylib..."
+  clang -fobjc-arc -dynamiclib -O2 \
+    -arch x86_64 -arch arm64 \
+    -mmacosx-version-min=14.0 \
+    -framework Foundation -framework CoreGraphics \
+    -install_name "@rpath/libAnvilDockIcon.dylib" \
+    "$ROOT_DIR/Sources/AnvilDockIcon/AnvilDockIcon.m" \
+    -o "$RESOURCES_DIR/libAnvilDockIcon.dylib"
+fi
+
 echo "🔏 Ad-hoc signing Anvil.app..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 

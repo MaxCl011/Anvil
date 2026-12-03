@@ -3,9 +3,19 @@ import AppKit
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var showCrossOverMigration = false
 
     var body: some View {
         Form {
+            Section("Interface") {
+                Picker("Interface Mode", selection: $appState.settings.interfaceMode) {
+                    ForEach(InterfaceMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
             Section("New Bottle Defaults") {
                 Picker("Default Wine Engine", selection: $appState.settings.defaultEngineID) {
                     Text("Auto (First Installed)").tag(Optional<UUID>.none)
@@ -44,6 +54,23 @@ struct SettingsView: View {
                 Toggle("Switch to Live Console when launching a game", isOn: $appState.settings.autoOpenConsoleOnLaunch)
             }
 
+            Section("Migration") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Migrate from CrossOver")
+                        Text(appState.crossOverCandidates.isEmpty
+                             ? "Move CrossOver bottles, games, saves, and shortcuts with zero extra disk usage."
+                             : "\(appState.crossOverCandidates.count) CrossOver bottle\(appState.crossOverCandidates.count == 1 ? "" : "s") ready to move.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Migrate from CrossOver…") {
+                        showCrossOverMigration = true
+                    }
+                }
+            }
+
             Section("System & Storage") {
                 HStack {
                     Text("Rosetta 2 Status")
@@ -69,12 +96,20 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 420)
+        .frame(width: 520, height: 500)
+        .sheet(isPresented: $showCrossOverMigration) {
+            CrossOverMigrationSheet()
+                .environmentObject(appState)
+        }
+        .onAppear {
+            appState.refreshCrossOverCandidates()
+        }
         .onChange(of: appState.settings.defaultEngineID) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.defaultGraphicsBackend) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.defaultWindowsVersion) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.defaultSyncMode) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.wineDebugLevel) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.autoOpenConsoleOnLaunch) { _, _ in appState.saveSettings() }
+        .onChange(of: appState.settings.interfaceMode) { _, _ in appState.saveSettings() }
     }
 }

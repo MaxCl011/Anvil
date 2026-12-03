@@ -45,6 +45,9 @@ final class BottleManager {
         env["WINEDEBUG"] = settings.wineDebugLevel
         // Silence noisy 150-line MoltenVK extension dump on every Wine process startup
         env["MVK_CONFIG_LOG_LEVEL"] = "0"
+        // Disable Metal shader validation overhead and skip redundant Linux menu builder on macOS
+        env["MTL_SHADER_VALIDATION"] = "0"
+        env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
 
         // Always provide isolated + stock engine + SharedFrameworks library search paths for direct Rosetta execution
         let libExt = effectiveRoot.appendingPathComponent("lib/external").path
@@ -202,6 +205,46 @@ final class BottleManager {
         )
     }
 
+    /// Pre-warms a bottle's cached `.anvil-engine` shim and persistent `wineserver -p180` in the background
+    /// so clicking Play skips cold-starting Wine's prefix server (saves 3–6 seconds per launch).
+    func prewarmBottle(
+        _ bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings
+    ) {
+        guard FileManager.default.fileExists(atPath: bottle.driveCURL.path) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let runtime = try? GraphicsLayerManager.shared.prepareBottleRuntime(
+                bottle.graphicsBackend,
+                for: bottle,
+                engine: engine,
+                log: { _, _ in }
+            ) else { return }
+
+            let env = self.buildEnvironment(
+                for: bottle,
+                engine: engine,
+                settings: settings,
+                wineRootOverride: runtime.wineRootURL,
+                wineBinaryOverride: runtime.wineBinaryPath,
+                wineserverOverride: runtime.wineserverPath,
+                extraEnv: runtime.environment
+            )
+            self.ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 180)
+        }
+    }
+
+    private func ensureWarmWineserver(wineserverPath: String, environment: [String: String], persistSeconds: Int = 180) {
+        guard FileManager.default.isExecutableFile(atPath: wineserverPath) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: wineserverPath)
+        proc.arguments = ["-p\(persistSeconds)"]
+        proc.environment = environment
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+    }
+
     /// Launches a Windows executable (.exe) or installer (.msi) inside the bottle using an isolated per-bottle graphics shim
     func runExecutable(
         path: String,
@@ -211,6 +254,7 @@ final class BottleManager {
         engine: InstalledEngine,
         settings: AppSettings,
         program: ProgramProfile? = nil,
+        onSpawned: (@Sendable (Int32) -> Void)? = nil,
         log: @escaping @Sendable (LogLevel, String) -> Void
     ) async throws -> CommandResult {
         let matchedProfile = GameProfileDatabase.match(forExecutablePath: path)
@@ -291,15 +335,32 @@ final class BottleManager {
         let workDir = workingDirectory ?? URL(fileURLWithPath: path).deletingLastPathComponent()
         let effectiveWorkDir = FileManager.default.fileExists(atPath: workDir.path) ? workDir : bottle.driveCURL
 
+        // Keep wineserver warm for 3 minutes after exit so subsequent game launches are near-instant
+        ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 180)
+
+        // Inject lightweight Dock squircle helper into Wine GUI processes so opaque square Windows icons
+        // (like Megabonk) render as native macOS squircles in the Dock, while transparent icons (like Schedule I) stay untouched.
+        var launchEnv = env
+        if let dylibURL = Bundle.main.resourceURL?.appendingPathComponent("libAnvilDockIcon.dylib"),
+           FileManager.default.fileExists(atPath: dylibURL.path) {
+            launchEnv["ANVIL_SQUIRCLE_DOCK_ICON"] = "1"
+            if let existing = launchEnv["DYLD_INSERT_LIBRARIES"], !existing.isEmpty {
+                launchEnv["DYLD_INSERT_LIBRARIES"] = "\(existing):\(dylibURL.path)"
+            } else {
+                launchEnv["DYLD_INSERT_LIBRARIES"] = dylibURL.path
+            }
+        }
+
         let backendLabel = activeBackend == .auto ? "Auto→\(resolvedBackend.shortBadge)" : resolvedBackend.shortBadge
         log(.command, "[\(bottle.name) | \(backendLabel) | \(bottle.syncMode.rawValue)] \(wineArgs.joined(separator: " "))")
 
         let result = try await ShellRunner.shared.run(
             executable: runtime.wineBinaryPath,
             arguments: wineArgs,
-            environment: env,
+            environment: launchEnv,
             workingDirectory: effectiveWorkDir,
             useRosetta: true,
+            onSpawned: onSpawned,
             onStdout: { chunk in
                 for line in chunk.split(separator: "\n", omittingEmptySubsequences: true) {
                     log(.stdout, String(line))
@@ -349,13 +410,34 @@ final class BottleManager {
 
     func killWineServer(bottle: Bottle, engine: InstalledEngine, settings: AppSettings, log: @escaping @Sendable (LogLevel, String) -> Void) async {
         let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        let isoServer = bottle.isolatedEngineURL.appendingPathComponent("bin/wineserver").path
+        let serverBin = FileManager.default.isExecutableFile(atPath: isoServer) ? isoServer : engine.wineserverPath
         log(.warning, "Terminating all Wine processes in '\(bottle.name)'…")
         _ = try? await ShellRunner.shared.run(
-            executable: engine.wineserverPath,
+            executable: serverBin,
             arguments: ["-k"],
             environment: env,
             useRosetta: true
         )
+    }
+
+    /// Terminates a single running game/program cleanly by PID and executable name.
+    func quitProgram(executablePath: String, pid: Int32?, log: @escaping @Sendable (LogLevel, String) -> Void) async {
+        let exeName = URL(fileURLWithPath: executablePath).lastPathComponent
+        log(.info, "Quitting \(exeName)…")
+
+        if let pid, pid > 0 {
+            kill(pid, SIGTERM)
+        }
+        // Also signal any child process whose command line contains the .exe filename
+        _ = try? await ShellRunner.shared.run(executable: "/usr/bin/pkill", arguments: ["-TERM", "-if", exeName])
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+
+        // Force kill if still alive
+        if let pid, pid > 0, kill(pid, 0) == 0 {
+            kill(pid, SIGKILL)
+        }
+        _ = try? await ShellRunner.shared.run(executable: "/usr/bin/pkill", arguments: ["-KILL", "-if", exeName])
     }
 
     func cloneBottle(_ source: Bottle, newName: String) throws -> Bottle {

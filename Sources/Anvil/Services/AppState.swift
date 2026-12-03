@@ -1,6 +1,35 @@
 import Foundation
 import SwiftUI
 import AppKit
+import CoreGraphics
+
+enum ProgramRunState: Equatable {
+    case idle
+    case launching(pid: Int32?)
+    case running(pid: Int32?)
+
+    var isIdle: Bool {
+        if case .idle = self { return true }
+        return false
+    }
+
+    var isLaunching: Bool {
+        if case .launching = self { return true }
+        return false
+    }
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+
+    var pid: Int32? {
+        switch self {
+        case .idle: return nil
+        case .launching(let pid), .running(let pid): return pid
+        }
+    }
+}
 
 enum SidebarSelection: Hashable {
     case bottle(UUID)
@@ -38,6 +67,9 @@ final class AppState: ObservableObject {
     @Published var showCreateBottleSheet = false
     @Published var showSetupWizard = false
     @Published var showUpdateSheet = false
+    @Published var showCrossOverMigrationSheet = false
+    @Published var crossOverCandidates: [CrossOverBottleCandidate] = []
+    @Published var isMigratingCrossOver = false
     @Published var availableUpdates: [ComponentUpdateItem] = []
     @Published var isCheckingUpdates = false
     @Published var isInstallingUpdates = false
@@ -48,7 +80,12 @@ final class AppState: ObservableObject {
     @Published var isRosettaInstalled: Bool = true
     @Published var hasRunningApps: Bool = false
     @Published var quitRequested: Bool = false
+    @Published var launchingGameTitle: String? = nil
+    @Published var launchOverlayID: UUID = UUID()
+    @Published var programStates: [UUID: ProgramRunState] = [:]
     @Published var crossOverPreflight: CrossOverSourcePreflight?
+    private var launchWatchers: [UUID: Task<Void, Never>] = [:]
+    private var programExecutables: [UUID: String] = [:]
     /// Keys of installs currently running (engine catalog IDs, "dxmt", "dxvk", "d3dmetal", "crossover-source", launcher IDs)
     @Published var inFlight: Set<String> = []
     private var processMonitorTimer: Timer?
@@ -72,7 +109,13 @@ final class AppState: ObservableObject {
         }
         startProcessMonitor()
         refreshDetectedGPTKDMG()
+        refreshCrossOverCandidates()
         buildInitialSetupChecklist()
+
+        // Pre-warm the initially selected bottle in the background for faster first launch
+        if let selected = selectedBottle {
+            prewarmBottle(selected)
+        }
 
         // First-launch auto-bootstrap: if core Wine / DXMT / DXVK / Winetricks are missing, auto-install them!
         let needsCoreSetup = engines.isEmpty
@@ -94,29 +137,106 @@ final class AppState: ObservableObject {
         Task { await refreshRunningAppsStatus() }
     }
 
+    func prewarmBottle(_ bottle: Bottle) {
+        guard let engine = engine(for: bottle) else { return }
+        BottleManager.shared.prewarmBottle(bottle, engine: engine, settings: settings)
+    }
+
+    func programState(for programID: UUID) -> ProgramRunState {
+        programStates[programID] ?? .idle
+    }
+
     func refreshRunningAppsStatus() async {
-        let running = await Task.detached(priority: .utility) { () -> Bool in
-            if ShellRunner.shared.hasActiveProcesses {
-                return true
-            }
+        let trackedExes = programExecutables
+        let currentStates = programStates
+
+        let (running, stillAliveIDs) = await Task.detached(priority: .utility) { () -> (Bool, Set<UUID>) in
+            let shellActive = ShellRunner.shared.hasActiveProcesses
+
+            // Check for active Wine game/app processes (exclude idle pre-warmed wineserver)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-            p.arguments = ["-f", "Application Support/Anvil/Engines|\\.anvil-engine|wineserver|wine-preloader|wine64-preloader"]
+            p.arguments = ["-if", "wine-preloader|wine64-preloader|\\.exe"]
             p.standardOutput = Pipe()
             p.standardError = Pipe()
-            do {
-                try p.run()
-                p.waitUntilExit()
-                return p.terminationStatus == 0
-            } catch {
-                return false
+            var anyWineApp = shellActive
+            if !anyWineApp {
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    anyWineApp = (p.terminationStatus == 0)
+                } catch {}
             }
+
+            // Verify tracked running programs are still alive
+            var alive = Set<UUID>()
+            for (progID, state) in currentStates where state.isRunning {
+                if let pid = state.pid, pid > 0, kill(pid, 0) == 0 {
+                    alive.insert(progID)
+                    continue
+                }
+                if let exePath = trackedExes[progID], Self.isExecutableRunning(exePath) {
+                    alive.insert(progID)
+                }
+            }
+            return (anyWineApp || !alive.isEmpty, alive)
         }.value
 
         hasRunningApps = running
         if !running && quitRequested {
             quitRequested = false
         }
+
+        // Reset any previously-running program that has since exited
+        for (progID, state) in programStates where state.isRunning && !stillAliveIDs.contains(progID) {
+            programStates[progID] = .idle
+            programExecutables.removeValue(forKey: progID)
+        }
+    }
+
+    nonisolated private static func isExecutableRunning(_ exePath: String) -> Bool {
+        let exeName = URL(fileURLWithPath: exePath).lastPathComponent
+        guard !exeName.isEmpty else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", exeName]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated private static func hasVisibleGameWindow(matchingPID targetPID: Int32?, exeName: String) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let lowerExe = exeName.lowercased().replacingOccurrences(of: ".exe", with: "")
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        for win in list {
+            guard let ownerPID = win[kCGWindowOwnerPID as String] as? Int32, ownerPID != ownPID else { continue }
+            guard let layer = win[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            guard let bounds = win[kCGWindowBounds as String] as? [String: Any],
+                  let w = bounds["Width"] as? Double,
+                  let h = bounds["Height"] as? Double,
+                  w >= 160, h >= 120 else { continue }
+
+            let ownerName = (win[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+            let windowTitle = (win[kCGWindowName as String] as? String ?? "").lowercased()
+
+            if let targetPID, ownerPID == targetPID {
+                return true
+            }
+            if ownerName.contains("wine") || ownerName.contains(lowerExe) || (!lowerExe.isEmpty && windowTitle.contains(lowerExe)) {
+                return true
+            }
+        }
+        return false
     }
 
     func loadAll() {
@@ -141,6 +261,12 @@ final class AppState: ObservableObject {
         if let data = try? encoder.encode(settings) {
             try? data.write(to: AnvilPaths.settingsFile, options: .atomic)
         }
+    }
+
+    func setInterfaceMode(_ mode: InterfaceMode) {
+        guard settings.interfaceMode != mode else { return }
+        settings.interfaceMode = mode
+        saveSettings()
     }
 
     func saveBottles() {
@@ -854,6 +980,55 @@ final class AppState: ObservableObject {
         }
     }
 
+    func refreshCrossOverCandidates() {
+        crossOverCandidates = CrossOverMigrator.shared.discoverBottles()
+    }
+
+    func migrateCrossOverBottles(
+        _ selected: [CrossOverBottleCandidate],
+        onComplete: ((Int) -> Void)? = nil
+    ) {
+        guard !selected.isEmpty, !isMigratingCrossOver else { return }
+        isMigratingCrossOver = true
+        let defaultEngineID = defaultEngine?.id
+        let existingNames = Set(bottles.map(\.name))
+        let taskID = beginTask(
+            title: "Migrating from CrossOver",
+            detail: "Moving \(selected.count) bottle\(selected.count == 1 ? "" : "s") (zero extra storage)…"
+        )
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                CrossOverMigrator.shared.migrateBottles(
+                    selected,
+                    defaultEngineID: defaultEngineID,
+                    existingBottleNames: existingNames,
+                    log: { level, msg in
+                        Task { @MainActor in self.appendLog(source: "CrossOver", level: level, message: msg) }
+                    }
+                )
+            }.value
+
+            if !result.migratedBottles.isEmpty {
+                bottles.append(contentsOf: result.migratedBottles)
+                saveBottles()
+                if let first = result.migratedBottles.first {
+                    selection = .bottle(first.id)
+                }
+            }
+
+            if !result.failed.isEmpty {
+                let summary = result.failed.map { "\($0.name): \($0.error)" }.joined(separator: "\n")
+                alertError = "Some bottles could not be moved:\n\(summary)"
+            }
+
+            refreshCrossOverCandidates()
+            endTask(id: taskID)
+            isMigratingCrossOver = false
+            onComplete?(result.migratedBottles.count)
+        }
+    }
+
     func runExecutablePicker(in bottle: Bottle) {
         let panel = NSOpenPanel()
         panel.title = "Run Windows Executable in \(bottle.name)"
@@ -886,9 +1061,49 @@ final class AppState: ObservableObject {
         let parsedArgs = BottleManager.parseArguments(arguments)
         let currentSettings = settings
         let workDir = program?.workingDirectory.map { URL(fileURLWithPath: $0) }
+        let launchName = program?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        let exeName = URL(fileURLWithPath: path).lastPathComponent
+
+        launchingGameTitle = launchName
+        launchOverlayID = UUID()
         hasRunningApps = true
         quitRequested = false
 
+        if let program {
+            launchWatchers[program.id]?.cancel()
+            programStates[program.id] = .launching(pid: nil)
+            programExecutables[program.id] = path
+
+            // Watch for the game's actual on-screen window so the button switches from Launching… → Quit the moment it opens
+            let progID = program.id
+            launchWatchers[progID] = Task { [weak self] in
+                let start = Date()
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    let current = self.programStates[progID] ?? .idle
+                    guard current.isLaunching else { return }
+
+                    let pid = current.pid
+                    let visible = await Task.detached(priority: .utility) {
+                        Self.hasVisibleGameWindow(matchingPID: pid, exeName: exeName)
+                    }.value
+
+                    if visible {
+                        self.programStates[progID] = .running(pid: pid)
+                        return
+                    }
+
+                    // Fallback: if the spawned process has been running for >18s (e.g. tray/headless launcher), mark running
+                    if Date().timeIntervalSince(start) > 18, let pid, kill(pid, 0) == 0 {
+                        self.programStates[progID] = .running(pid: pid)
+                        return
+                    }
+                }
+            }
+        }
+
+        // Launch Wine immediately in parallel with the swirling splash (zero artificial delay!)
         Task {
             do {
                 let res = try await BottleManager.shared.runExecutable(
@@ -899,6 +1114,15 @@ final class AppState: ObservableObject {
                     engine: engine,
                     settings: currentSettings,
                     program: program,
+                    onSpawned: { pid in
+                        if let program {
+                            Task { @MainActor in
+                                if self.programStates[program.id]?.isLaunching == true {
+                                    self.programStates[program.id] = .launching(pid: pid)
+                                }
+                            }
+                        }
+                    },
                     log: { level, msg in
                         Task { @MainActor in self.appendLog(source: bottle.name, level: level, message: msg) }
                     }
@@ -908,6 +1132,42 @@ final class AppState: ObservableObject {
                 appendLog(source: bottle.name, level: .stderr, message: error.localizedDescription)
                 alertError = error.localizedDescription
             }
+
+            if let program {
+                // If a launcher spawned a detached child .exe that is still running, keep Quit active until it exits
+                let stillAlive = await Task.detached(priority: .utility) {
+                    Self.isExecutableRunning(path)
+                }.value
+                if stillAlive {
+                    if programStates[program.id]?.isLaunching == true {
+                        programStates[program.id] = .running(pid: nil)
+                    }
+                } else {
+                    launchWatchers[program.id]?.cancel()
+                    launchWatchers.removeValue(forKey: program.id)
+                    programStates[program.id] = .idle
+                    programExecutables.removeValue(forKey: program.id)
+                }
+            }
+        }
+    }
+
+    func quitProgram(_ program: ProgramProfile, in bottle: Bottle) {
+        let pid = programStates[program.id]?.pid
+        launchWatchers[program.id]?.cancel()
+        launchWatchers.removeValue(forKey: program.id)
+        programStates[program.id] = .idle
+        programExecutables.removeValue(forKey: program.id)
+
+        Task {
+            await BottleManager.shared.quitProgram(
+                executablePath: program.executablePath,
+                pid: pid,
+                log: { level, msg in
+                    Task { @MainActor in self.appendLog(source: bottle.name, level: level, message: msg) }
+                }
+            )
+            await refreshRunningAppsStatus()
         }
     }
 
@@ -936,6 +1196,12 @@ final class AppState: ObservableObject {
 
     func killWineServer(in bottle: Bottle) {
         guard let engine = engine(for: bottle) else { return }
+        for prog in bottle.pinnedPrograms {
+            launchWatchers[prog.id]?.cancel()
+            launchWatchers.removeValue(forKey: prog.id)
+            programStates[prog.id] = .idle
+            programExecutables.removeValue(forKey: prog.id)
+        }
         let currentSettings = settings
         Task {
             await BottleManager.shared.killWineServer(
@@ -946,6 +1212,7 @@ final class AppState: ObservableObject {
                     Task { @MainActor in self.appendLog(source: bottle.name, level: level, message: msg) }
                 }
             )
+            await refreshRunningAppsStatus()
         }
     }
 
@@ -978,6 +1245,10 @@ final class AppState: ObservableObject {
     /// Immediately kills all Wine processes and hides Force Quit once everything has stopped.
     func forceQuitAllApplications() {
         appendLog(source: "System", level: .warning, message: "Force quitting all running Windows applications…")
+        for (_, watcher) in launchWatchers { watcher.cancel() }
+        launchWatchers.removeAll()
+        programStates.removeAll()
+        programExecutables.removeAll()
         ShellRunner.shared.terminateAllRunningProcesses(force: true)
         let currentSettings = settings
         let allBottles = bottles

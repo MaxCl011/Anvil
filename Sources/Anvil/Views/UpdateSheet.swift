@@ -10,10 +10,11 @@ struct UpdateSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                AnvilMarkView(size: 36)
+            // Header
+            HStack(spacing: 14) {
+                AnvilMarkView(size: 40)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Anvil Updates")
+                    Text("Updates")
                         .font(.title2.weight(.semibold))
                     Text(statusSubtitle)
                         .font(.callout)
@@ -27,14 +28,15 @@ struct UpdateSheet: View {
             }
 
             if appState.isCheckingUpdates && appState.availableUpdates.isEmpty {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     ProgressView()
-                    Text("Checking GitHub releases and local Downloads for updates…")
+                    Text("Checking releases and local downloads…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 180)
+                .frame(maxWidth: .infinity, minHeight: 190)
                 .background(AnvilTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AnvilTheme.subtleBorder))
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
@@ -42,15 +44,17 @@ struct UpdateSheet: View {
                             updateRow(item)
                             if idx < appState.availableUpdates.count - 1 {
                                 Divider()
+                                    .padding(.leading, 46)
                             }
                         }
                     }
                     .background(AnvilTheme.surfaceCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AnvilTheme.subtleBorder))
                 }
-                .frame(maxHeight: 340)
+                .frame(maxHeight: 330)
             }
 
+            // Footer
             HStack(spacing: 10) {
                 Button {
                     appState.checkForUpdates(openSheet: false)
@@ -72,8 +76,8 @@ struct UpdateSheet: View {
                     } label: {
                         Label(
                             appState.isInstallingUpdates
-                                ? "Installing Updates…"
-                                : "Install Updates (\(installableCount))",
+                                ? "Installing…"
+                                : "Install All (\(installableCount))",
                             systemImage: "arrow.down.circle.fill"
                         )
                     }
@@ -84,8 +88,8 @@ struct UpdateSheet: View {
                 }
             }
         }
-        .padding(22)
-        .frame(width: 610)
+        .padding(24)
+        .frame(width: 590)
         .onAppear {
             if appState.availableUpdates.isEmpty && !appState.isCheckingUpdates {
                 appState.checkForUpdates(openSheet: false)
@@ -98,26 +102,24 @@ struct UpdateSheet: View {
             return "Checking Wine engines, DXMT, DXVK, Winetricks, and Apple GPTK…"
         }
         if appState.isInstallingUpdates {
-            return "Installing updates in the background…"
+            return "Installing selected updates…"
         }
         if installableCount > 0 {
             return "\(installableCount) update\(installableCount == 1 ? "" : "s") ready to install."
         }
-        return "All open-source engines and graphics layers are up to date."
+        return "Engines and graphics layers are up to date."
     }
 
     private func updateRow(_ item: ComponentUpdateItem) -> some View {
         HStack(spacing: 12) {
             stateIcon(item.state)
-                .frame(width: 22)
+                .frame(width: 20)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(item.name)
-                        .font(.callout.weight(.semibold))
-                    Text("\(item.currentVersion) → \(item.latestVersion)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .font(.callout.weight(.medium))
+                    versionBadge(current: item.currentVersion, latest: item.latestVersion, hasUpdate: item.isInstallable)
                 }
                 Text(item.detail)
                     .font(.caption)
@@ -125,7 +127,7 @@ struct UpdateSheet: View {
                     .lineLimit(2)
             }
 
-            Spacer()
+            Spacer(minLength: 12)
 
             rowAction(item)
         }
@@ -134,20 +136,51 @@ struct UpdateSheet: View {
     }
 
     @ViewBuilder
+    private func versionBadge(current: String, latest: String, hasUpdate: Bool) -> some View {
+        if hasUpdate {
+            HStack(spacing: 4) {
+                Text(current)
+                    .foregroundStyle(.secondary)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.tertiary)
+                Text(latest)
+                    .foregroundStyle(AnvilTheme.ember)
+                    .fontWeight(.semibold)
+            }
+            .font(.caption.monospaced())
+        } else {
+            Text(current)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
     private func rowAction(_ item: ComponentUpdateItem) -> some View {
         switch item.state {
         case .updating(let progress):
             if let progress {
-                ProgressView(value: progress)
-                    .frame(width: 80)
+                HStack(spacing: 6) {
+                    ProgressView(value: progress)
+                        .tint(AnvilTheme.ember)
+                        .frame(width: 68)
+                    Text("\(Int(progress * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 ProgressView()
                     .controlSize(.small)
             }
         case .updated:
-            StatusPill(text: "Updated", tint: .green, symbol: "checkmark")
+            Text("Updated")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
         case .upToDate:
-            StatusPill(text: "Up to Date", tint: .green, symbol: "checkmark")
+            Text("Current")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .updateAvailable:
             Button("Install") {
                 appState.installSingleUpdate(item.id)
@@ -180,11 +213,11 @@ struct UpdateSheet: View {
             Image(systemName: "arrow.down.circle.fill")
                 .foregroundStyle(AnvilTheme.ember)
         case .manualCheck:
-            Image(systemName: "safari.fill")
-                .foregroundStyle(.blue)
+            Image(systemName: "arrow.up.right.circle")
+                .foregroundStyle(.secondary)
         case .updating:
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .foregroundStyle(AnvilTheme.ember)
+            ProgressView()
+                .controlSize(.mini)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)

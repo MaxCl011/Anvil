@@ -62,6 +62,13 @@ struct AnvilApp: App {
 
                 Divider()
 
+                Button(appState.settings.interfaceMode == .normal ? "Switch to Advanced Mode" : "Switch to Normal Mode") {
+                    appState.setInterfaceMode(appState.settings.interfaceMode == .normal ? .advanced : .normal)
+                }
+                .keyboardShortcut("a", modifiers: [.command, .option])
+
+                Divider()
+
                 Button("Quit All Applications") {
                     appState.quitAllApplications()
                 }

@@ -2,58 +2,127 @@ import SwiftUI
 
 struct MainView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var showSplash = true
+    @State private var contentRevealed = false
+
+    private var modeBinding: Binding<InterfaceMode> {
+        Binding(
+            get: { appState.settings.interfaceMode },
+            set: { appState.setInterfaceMode($0) }
+        )
+    }
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView()
-        } detail: {
-            VStack(spacing: 0) {
-                if !appState.isRosettaInstalled {
-                    rosettaWarningBanner
-                }
-                ActiveTasksBanner(tasks: appState.activeTasks)
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .navigationTitle(currentTitle)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    appState.showCreateBottleSheet = true
-                } label: {
-                    Label("New Bottle", systemImage: "plus")
-                }
-                .help("Create a new Windows bottle (⌘N)")
-
-                if let bottle = appState.selectedBottle {
-                    Button {
-                        appState.runExecutablePicker(in: bottle)
-                    } label: {
-                        Label("Run Executable", systemImage: "play.fill")
+        ZStack {
+            NavigationSplitView {
+                SidebarView()
+            } detail: {
+                VStack(spacing: 0) {
+                    if !appState.isRosettaInstalled {
+                        rosettaWarningBanner
                     }
-                    .help("Run a .exe or .msi inside \(bottle.name) (⌘R)")
+                    ActiveTasksBanner(tasks: appState.activeTasks)
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationTitle(currentTitle)
+            .opacity(contentRevealed ? 1.0 : 0.0)
+            .scaleEffect(contentRevealed || reduceMotion ? 1.0 : 0.985)
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Picker("Mode", selection: modeBinding) {
+                        ForEach(InterfaceMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 152)
+                    .help("Switch between Normal (condensed inspector) and Advanced (all Wine tools)")
                 }
 
-                Button {
-                    appState.quitAllApplications()
-                } label: {
-                    Label("Quit All Applications", systemImage: "xmark.circle")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Gracefully quit all running Windows applications (⌘K)")
-
-                if appState.quitRequested {
-                    Button(role: .destructive) {
-                        appState.forceQuitAllApplications()
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        appState.showCreateBottleSheet = true
                     } label: {
-                        Label("Force Quit", systemImage: "bolt.slash.fill")
+                        Label("New Bottle", systemImage: "plus")
+                    }
+                    .help("Create a new bottle (⌘N)")
+
+                    if let bottle = appState.selectedBottle {
+                        Button {
+                            appState.runExecutablePicker(in: bottle)
+                        } label: {
+                            Label("Run", systemImage: "play.fill")
+                        }
+                        .help("Run a .exe or .msi in \(bottle.name) (⌘R)")
+                    }
+
+                    Button {
+                        appState.checkForUpdates(openSheet: true)
+                    } label: {
+                        Label(
+                            appState.pendingUpdateCount > 0
+                                ? "Updates (\(appState.pendingUpdateCount))"
+                                : "Updates",
+                            systemImage: appState.pendingUpdateCount > 0
+                                ? "arrow.down.circle.fill"
+                                : "arrow.clockwise"
+                        )
+                    }
+                    .help("Check for engine and graphics layer updates (⌘U)")
+
+                    Button {
+                        appState.quitAllApplications()
+                    } label: {
+                        Label("Quit All Apps", systemImage: "xmark.circle")
                             .labelStyle(.titleAndIcon)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .help("Immediately kill all unresponsive Wine applications (⌘⌥K)")
+                    .help("Quit all running Windows applications (⌘K)")
+
+                    if appState.quitRequested {
+                        Button(role: .destructive) {
+                            appState.forceQuitAllApplications()
+                        } label: {
+                            Label("Force Quit", systemImage: "bolt.slash.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .help("Force quit all unresponsive Windows applications (⌘⌥K)")
+                    }
                 }
+            }
+
+            // App launch splash
+            if showSplash {
+                AnvilSplashView(
+                    onRevealStart: {
+                        withAnimation(.easeOut(duration: reduceMotion ? 0.22 : 0.48)) {
+                            contentRevealed = true
+                        }
+                    },
+                    onFinished: {
+                        contentRevealed = true
+                        showSplash = false
+                    }
+                )
+                .zIndex(10)
+            }
+
+            // Game launch splash (same Anvil swirling semi-circles animation before a game starts)
+            if let launchingGame = appState.launchingGameTitle {
+                AnvilSplashView(
+                    subtitle: "Launching \(launchingGame)",
+                    onFinished: {
+                        appState.launchingGameTitle = nil
+                    }
+                )
+                .id(appState.launchOverlayID)
+                .zIndex(12)
             }
         }
         .sheet(isPresented: $appState.showCreateBottleSheet) {
@@ -68,8 +137,12 @@ struct MainView: View {
             UpdateSheet()
                 .environmentObject(appState)
         }
+        .sheet(isPresented: $appState.showCrossOverMigrationSheet) {
+            CrossOverMigrationSheet()
+                .environmentObject(appState)
+        }
         .alert(
-            "Anvil Notice",
+            "Anvil",
             isPresented: Binding(
                 get: { appState.alertError != nil },
                 set: { if !$0 { appState.alertError = nil } }
@@ -86,11 +159,11 @@ struct MainView: View {
         case .bottle(let id):
             return appState.bottle(for: id)?.name ?? "Bottle"
         case .enginesAndLayers:
-            return "Engines & Graphics Layers"
+            return "Engines & Layers"
         case .launchers:
             return "Game Launchers"
         case .console:
-            return "Live Console"
+            return "Console"
         case nil:
             return "Anvil"
         }
@@ -120,10 +193,10 @@ struct MainView: View {
         HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Rosetta 2 Required for Windows x86_64 Games")
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Rosetta 2 Required")
                     .font(.callout.weight(.semibold))
-                Text("Install Apple's Rosetta 2 translation layer so Wine engines can execute Windows binaries on Apple Silicon.")
+                Text("Install Rosetta 2 so Wine can run Windows apps on Apple Silicon.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -133,10 +206,11 @@ struct MainView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(AnvilTheme.ember)
+            .controlSize(.small)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color.orange.opacity(0.12))
+        .background(Color.orange.opacity(0.10))
         .overlay(Divider(), alignment: .bottom)
     }
 
