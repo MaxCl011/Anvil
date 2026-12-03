@@ -5,6 +5,7 @@ import SwiftUI
 struct AnvilSplashView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var subtitle: String? = nil
+    var detail: String? = nil
     var onRevealStart: (() -> Void)? = nil
     let onFinished: () -> Void
 
@@ -78,11 +79,20 @@ struct AnvilSplashView: View {
                     .opacity(logoOpacity)
 
                 if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .offset(y: 112)
-                        .opacity(logoOpacity)
+                    VStack(spacing: 4) {
+                        Text(subtitle)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.primary)
+                        if let detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 340)
+                        }
+                    }
+                    .offset(y: detail != nil ? 124 : 112)
+                    .opacity(logoOpacity)
                 }
             }
         }

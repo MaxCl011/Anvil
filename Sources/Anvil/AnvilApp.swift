@@ -1,13 +1,29 @@
 import SwiftUI
 import AppKit
 
+final class AnvilAppDelegate: NSObject, NSApplicationDelegate {
+    var openMainWindowAction: (() -> Void)?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openMainWindowAction?()
+            for window in sender.windows where window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+            sender.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+}
+
 @main
 struct AnvilApp: App {
+    @NSApplicationDelegateAdaptor(AnvilAppDelegate.self) private var appDelegate
     @StateObject private var appState = AppState()
 
     var body: some Scene {
-        WindowGroup {
-            MainView()
+        Window("Anvil", id: "main") {
+            MainWindowHost(appDelegate: appDelegate)
                 .environmentObject(appState)
                 .frame(minWidth: 880, minHeight: 580)
                 .onAppear {
@@ -19,9 +35,16 @@ struct AnvilApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Bottle…") {
+                    appDelegate.openMainWindowAction?()
                     appState.showCreateBottleSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
+
+                Button("Show Anvil Window") {
+                    appDelegate.openMainWindowAction?()
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .keyboardShortcut("0", modifiers: .command)
             }
 
             CommandMenu("Forge") {
@@ -87,5 +110,19 @@ struct AnvilApp: App {
             SettingsView()
                 .environmentObject(appState)
         }
+    }
+}
+
+private struct MainWindowHost: View {
+    let appDelegate: AnvilAppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        MainView()
+            .onAppear {
+                appDelegate.openMainWindowAction = { [openWindow] in
+                    openWindow(id: "main")
+                }
+            }
     }
 }

@@ -4,7 +4,7 @@ struct MainView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var showSplash = true
+    @State private var showSplash = false
     @State private var contentRevealed = false
 
     private var modeBinding: Binding<InterfaceMode> {
@@ -100,7 +100,7 @@ struct MainView: View {
                 }
             }
 
-            // App launch splash
+            // App launch splash (runs once on cold startup; reopening a closed window is instant)
             if showSplash {
                 AnvilSplashView(
                     onRevealStart: {
@@ -111,6 +111,7 @@ struct MainView: View {
                     onFinished: {
                         contentRevealed = true
                         showSplash = false
+                        appState.hasPlayedStartupSplash = true
                     }
                 )
                 .zIndex(10)
@@ -120,12 +121,23 @@ struct MainView: View {
             if let launchingGame = appState.launchingGameTitle {
                 AnvilSplashView(
                     subtitle: "Launching \(launchingGame)",
+                    detail: appState.launchingGameDetail,
                     onFinished: {
                         appState.launchingGameTitle = nil
+                        appState.launchingGameDetail = nil
                     }
                 )
                 .id(appState.launchOverlayID)
                 .zIndex(12)
+            }
+        }
+        .onAppear {
+            if !appState.hasPlayedStartupSplash {
+                showSplash = true
+                contentRevealed = false
+            } else {
+                showSplash = false
+                contentRevealed = true
             }
         }
         .sheet(isPresented: $appState.showCreateBottleSheet) {

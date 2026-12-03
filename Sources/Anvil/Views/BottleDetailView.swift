@@ -65,12 +65,14 @@ struct BottleDetailView: View {
             }
             .onAppear {
                 appState.prewarmBottle(bottle)
+                appState.scanAndAutoPinInstalledGames(in: bottle.id)
             }
             .onChange(of: bottleID) { _, _ in
                 scannedExecutables = []
                 diagnosticChecks = []
                 if let current = appState.bottle(for: bottleID) {
                     appState.prewarmBottle(current)
+                    appState.scanAndAutoPinInstalledGames(in: current.id)
                 }
             }
         }
@@ -500,6 +502,7 @@ struct BottleDetailView: View {
                                 bottle: bottle,
                                 activeEngine: appState.engine(for: bottle),
                                 runState: appState.programState(for: program.id),
+                                isFirstBootLaunching: appState.firstBootLaunchingIDs.contains(program.id),
                                 onPlay: {
                                     appState.runExecutable(
                                         at: program.executablePath,
@@ -521,6 +524,10 @@ struct BottleDetailView: View {
                                 onUnpin: {
                                     var updated = bottle
                                     updated.pinnedPrograms.removeAll { $0.id == program.id }
+                                    let canonicalPath = URL(fileURLWithPath: program.executablePath).standardizedFileURL.path.lowercased()
+                                    if !updated.ignoredAutoPinPaths.contains(canonicalPath) {
+                                        updated.ignoredAutoPinPaths.append(canonicalPath)
+                                    }
                                     appState.updateBottle(updated)
                                 }
                             )
@@ -831,6 +838,20 @@ struct BottleDetailView: View {
                                 subtitle: "Applies local proxy DLLs and dlllist.txt overrides for mods and fixes.",
                                 isOn: binding.autoLoadLocalDLLs
                             )
+
+                            Divider().padding(.leading, 14)
+
+                            settingToggleRow(
+                                title: "First-Boot Launch Notice",
+                                subtitle: "Shows a note on a game's first launch that shader compilation takes longer.",
+                                isOn: Binding(
+                                    get: { appState.settings.showFirstBootNotice },
+                                    set: {
+                                        appState.settings.showFirstBootNotice = $0
+                                        appState.saveSettings()
+                                    }
+                                )
+                            )
                         }
                     } label: {
                         HStack {
@@ -1009,6 +1030,7 @@ private struct ProgramCardView: View {
     let bottle: Bottle
     let activeEngine: InstalledEngine?
     let runState: ProgramRunState
+    let isFirstBootLaunching: Bool
     let onPlay: () -> Void
     let onQuit: () -> Void
     let onEdit: () -> Void
@@ -1080,7 +1102,7 @@ private struct ProgramCardView: View {
             HStack {
                 switch runState {
                 case .launching:
-                    Text("Starting game…")
+                    Text(isFirstBootLaunching ? "First boot takes longer…" : "Starting game…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 case .running:

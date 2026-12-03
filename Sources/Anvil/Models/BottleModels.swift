@@ -119,6 +119,7 @@ struct Bottle: Identifiable, Codable, Hashable {
     var autoLoadLocalDLLs: Bool
     var customEnvVars: [EnvVarItem]
     var pinnedPrograms: [ProgramProfile]
+    var ignoredAutoPinPaths: [String]
     var installedVerbs: [String]
     var createdAt: Date
     var lastUsedAt: Date?
@@ -151,6 +152,7 @@ struct Bottle: Identifiable, Codable, Hashable {
         autoLoadLocalDLLs: Bool = true,
         customEnvVars: [EnvVarItem] = [],
         pinnedPrograms: [ProgramProfile] = [],
+        ignoredAutoPinPaths: [String] = [],
         installedVerbs: [String] = [],
         createdAt: Date = Date(),
         lastUsedAt: Date? = nil
@@ -174,6 +176,7 @@ struct Bottle: Identifiable, Codable, Hashable {
         self.autoLoadLocalDLLs = autoLoadLocalDLLs
         self.customEnvVars = customEnvVars
         self.pinnedPrograms = pinnedPrograms
+        self.ignoredAutoPinPaths = ignoredAutoPinPaths
         self.installedVerbs = installedVerbs
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
@@ -200,6 +203,7 @@ struct Bottle: Identifiable, Codable, Hashable {
         autoLoadLocalDLLs = try c.decodeIfPresent(Bool.self, forKey: .autoLoadLocalDLLs) ?? true
         customEnvVars = try c.decodeIfPresent([EnvVarItem].self, forKey: .customEnvVars) ?? []
         pinnedPrograms = try c.decodeIfPresent([ProgramProfile].self, forKey: .pinnedPrograms) ?? []
+        ignoredAutoPinPaths = try c.decodeIfPresent([String].self, forKey: .ignoredAutoPinPaths) ?? []
         installedVerbs = try c.decodeIfPresent([String].self, forKey: .installedVerbs) ?? []
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
@@ -228,6 +232,7 @@ struct AppSettings: Codable {
     var wineDebugLevel: String = "-all"
     var autoOpenConsoleOnLaunch: Bool = false
     var interfaceMode: InterfaceMode = .normal
+    var showFirstBootNotice: Bool = true
 
     init(
         defaultEngineID: UUID? = nil,
@@ -236,7 +241,8 @@ struct AppSettings: Codable {
         defaultSyncMode: SyncMode = .msync,
         wineDebugLevel: String = "-all",
         autoOpenConsoleOnLaunch: Bool = false,
-        interfaceMode: InterfaceMode = .normal
+        interfaceMode: InterfaceMode = .normal,
+        showFirstBootNotice: Bool = true
     ) {
         self.defaultEngineID = defaultEngineID
         self.defaultGraphicsBackend = defaultGraphicsBackend
@@ -245,6 +251,7 @@ struct AppSettings: Codable {
         self.wineDebugLevel = wineDebugLevel
         self.autoOpenConsoleOnLaunch = autoOpenConsoleOnLaunch
         self.interfaceMode = interfaceMode
+        self.showFirstBootNotice = showFirstBootNotice
     }
 
     init(from decoder: Decoder) throws {
@@ -256,5 +263,6 @@ struct AppSettings: Codable {
         wineDebugLevel = try c.decodeIfPresent(String.self, forKey: .wineDebugLevel) ?? "-all"
         autoOpenConsoleOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoOpenConsoleOnLaunch) ?? false
         interfaceMode = try c.decodeIfPresent(InterfaceMode.self, forKey: .interfaceMode) ?? .normal
+        showFirstBootNotice = try c.decodeIfPresent(Bool.self, forKey: .showFirstBootNotice) ?? true
     }
 }

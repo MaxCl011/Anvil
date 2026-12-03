@@ -86,11 +86,16 @@ final class AppState: ObservableObject {
     @Published var hasRunningApps: Bool = false
     @Published var quitRequested: Bool = false
     @Published var launchingGameTitle: String? = nil
+    @Published var launchingGameDetail: String? = nil
     @Published var launchOverlayID: UUID = UUID()
+    @Published var hasPlayedStartupSplash: Bool = false
     @Published var programStates: [UUID: ProgramRunState] = [:]
+    @Published var firstBootLaunchingIDs: Set<UUID> = []
     @Published var crossOverPreflight: CrossOverSourcePreflight?
     private var launchWatchers: [UUID: Task<Void, Never>] = [:]
     private var programExecutables: [UUID: String] = [:]
+    private var monitorTickCount: Int = 0
+    private var autoScanInFlight: Set<UUID> = []
     /// Keys of installs currently running (engine catalog IDs, "dxmt", "dxvk", "d3dmetal", "crossover-source", launcher IDs)
     @Published var inFlight: Set<String> = []
     private var processMonitorTimer: Timer?
@@ -199,6 +204,50 @@ final class AppState: ObservableObject {
         for (progID, state) in programStates where state.isRunning && !stillAliveIDs.contains(progID) {
             programStates[progID] = .idle
             programExecutables.removeValue(forKey: progID)
+        }
+
+        // Periodically (~every 7.5s) auto-pin newly installed games while a launcher/installer is running
+        monitorTickCount += 1
+        if running && monitorTickCount % 5 == 0 {
+            for bottle in bottles {
+                scanAndAutoPinInstalledGames(in: bottle.id)
+            }
+        }
+    }
+
+    /// Scans Steam/Epic/GOG/EA/Ubisoft/Battle.net manifests and Desktop/Start Menu shortcuts in a bottle
+    /// and automatically pins any newly installed games/apps (respecting previously unpinned paths).
+    func scanAndAutoPinInstalledGames(in bottleID: UUID) {
+        guard !autoScanInFlight.contains(bottleID),
+              let bottle = bottle(for: bottleID) else { return }
+        autoScanInFlight.insert(bottleID)
+
+        Task {
+            defer { autoScanInFlight.remove(bottleID) }
+            let newlyFound = await Task.detached(priority: .utility) {
+                InstalledGameDiscovery.shared.discoverNewPrograms(in: bottle)
+            }.value
+
+            guard !newlyFound.isEmpty,
+                  let idx = bottles.firstIndex(where: { $0.id == bottleID }) else { return }
+
+            var existing = Set(bottles[idx].pinnedPrograms.map { URL(fileURLWithPath: $0.executablePath).standardizedFileURL.path.lowercased() })
+            let ignored = Set(bottles[idx].ignoredAutoPinPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path.lowercased() })
+            var addedNames: [String] = []
+
+            for prog in newlyFound {
+                let key = URL(fileURLWithPath: prog.executablePath).standardizedFileURL.path.lowercased()
+                guard !existing.contains(key), !ignored.contains(key) else { continue }
+                existing.insert(key)
+                bottles[idx].pinnedPrograms.append(prog)
+                addedNames.append(prog.name)
+            }
+
+            if !addedNames.isEmpty {
+                saveBottles()
+                let label = addedNames.joined(separator: ", ")
+                appendLog(source: bottles[idx].name, level: .success, message: "Auto-pinned newly installed app\(addedNames.count == 1 ? "" : "s"): \(label)")
+            }
         }
     }
 
@@ -1079,6 +1128,7 @@ final class AppState: ObservableObject {
                 saveBottles()
                 if let first = result.migratedBottles.first {
                     selection = .bottle(first.id)
+                    prewarmBottle(first)
                 }
             }
 
@@ -1115,6 +1165,9 @@ final class AppState: ObservableObject {
             selection = .console
         }
 
+        // Determine whether this is the game's first launch before stamping lastLaunchedAt
+        let isFirstBoot = (program?.lastLaunchedAt == nil)
+
         if let idx = bottles.firstIndex(where: { $0.id == bottle.id }) {
             bottles[idx].lastUsedAt = Date()
             if let program, let pIdx = bottles[idx].pinnedPrograms.firstIndex(where: { $0.id == program.id }) {
@@ -1130,6 +1183,9 @@ final class AppState: ObservableObject {
         let exeName = URL(fileURLWithPath: path).lastPathComponent
 
         launchingGameTitle = launchName
+        launchingGameDetail = (isFirstBoot && settings.showFirstBootNotice)
+            ? "First boot will take longer while Wine and shaders initialize."
+            : nil
         launchOverlayID = UUID()
         hasRunningApps = true
         quitRequested = false
@@ -1138,6 +1194,11 @@ final class AppState: ObservableObject {
             launchWatchers[program.id]?.cancel()
             programStates[program.id] = .launching(pid: nil)
             programExecutables[program.id] = path
+            if isFirstBoot && settings.showFirstBootNotice {
+                firstBootLaunchingIDs.insert(program.id)
+            } else {
+                firstBootLaunchingIDs.remove(program.id)
+            }
 
             // Watch for the game's actual on-screen window so the button switches from Launching… → Quit the moment it opens
             let progID = program.id
@@ -1156,12 +1217,14 @@ final class AppState: ObservableObject {
 
                     if visible {
                         self.programStates[progID] = .running(pid: pid)
+                        self.firstBootLaunchingIDs.remove(progID)
                         return
                     }
 
                     // Fallback: if the spawned process has been running for >18s (e.g. tray/headless launcher), mark running
                     if Date().timeIntervalSince(start) > 18, let pid, kill(pid, 0) == 0 {
                         self.programStates[progID] = .running(pid: pid)
+                        self.firstBootLaunchingIDs.remove(progID)
                         return
                     }
                 }
@@ -1211,9 +1274,13 @@ final class AppState: ObservableObject {
                     launchWatchers[program.id]?.cancel()
                     launchWatchers.removeValue(forKey: program.id)
                     programStates[program.id] = .idle
+                    firstBootLaunchingIDs.remove(program.id)
                     programExecutables.removeValue(forKey: program.id)
                 }
             }
+
+            // Auto-pin any newly installed games/apps after an installer or launcher exits
+            scanAndAutoPinInstalledGames(in: bottle.id)
         }
     }
 

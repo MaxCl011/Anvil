@@ -2,6 +2,8 @@ import Foundation
 
 final class BottleManager {
     static let shared = BottleManager()
+    private let prewarmLock = NSLock()
+    private var prewarmedBottles: Set<UUID> = []
     private init() {}
 
     func loadBottles() -> [Bottle] {
@@ -205,33 +207,47 @@ final class BottleManager {
         )
     }
 
-    /// Pre-warms a bottle's cached `.anvil-engine-<backend>` shim and persistent `wineserver -p180` in the background
-    /// so clicking Play skips cold-starting Wine's prefix server (saves 3–6 seconds per launch).
+    /// Silently pre-warms a bottle once per session in the background:
+    /// 1. Stages `.anvil-engine-<backend>` & graphics DLLs ahead of time
+    /// 2. Starts persistent `wineserver -p300`
+    /// 3. Runs a silent, windowless `wine cmd /c exit` to finish any pending prefix updates,
+    ///    warm Rosetta 2's translation cache, and boot Wine background services into RAM
+    /// 4. Lightly primes the macOS page cache for the graphics DLLs and primary pinned game binaries
     func prewarmBottle(
         _ bottle: Bottle,
         engine: InstalledEngine,
         settings: AppSettings
     ) {
         guard FileManager.default.fileExists(atPath: bottle.driveCURL.path) else { return }
+
+        prewarmLock.lock()
+        let alreadyWarmed = prewarmedBottles.contains(bottle.id)
+        if !alreadyWarmed {
+            prewarmedBottles.insert(bottle.id)
+        }
+        prewarmLock.unlock()
+
         DispatchQueue.global(qos: .utility).async {
-            // Preserve the bottle's already-staged backend when set to Auto so pre-warming
-            // never flips DXMT ↔ D3DMetal before the user clicks Play on a game!
+            // Preserve already-staged backend when set to Auto, or infer from the first pinned game
             var prewarmBackend = bottle.graphicsBackend
+            var sampleExePath: String? = bottle.pinnedPrograms.first?.executablePath
             if bottle.graphicsBackend == .auto,
                let data = try? Data(contentsOf: bottle.deployedLayerManifestURL),
                let manifest = try? JSONDecoder().decode(DeployedLayerManifest.self, from: data),
                GraphicsLayerManager.shared.isBackendAvailable(manifest.backend) {
                 prewarmBackend = manifest.backend
+                sampleExePath = nil
             }
 
             guard let runtime = try? GraphicsLayerManager.shared.prepareBottleRuntime(
                 prewarmBackend,
                 for: bottle,
                 engine: engine,
+                executablePath: sampleExePath,
                 log: { _, _ in }
             ) else { return }
 
-            let env = self.buildEnvironment(
+            var env = self.buildEnvironment(
                 for: bottle,
                 engine: engine,
                 settings: settings,
@@ -240,7 +256,73 @@ final class BottleManager {
                 wineserverOverride: runtime.wineserverPath,
                 extraEnv: runtime.environment
             )
-            self.ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 180)
+            env["WINEDEBUG"] = "-all"
+
+            // Always keep wineserver hot (idempotent if already running)
+            self.ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 300)
+
+            // Only run the silent Wine service + Rosetta cold-boot pass once per bottle session
+            if !alreadyWarmed {
+                self.runSilentWineWarmup(wineBinaryPath: runtime.wineBinaryPath, environment: env, workingDirectory: bottle.driveCURL)
+                self.warmPageCache(for: bottle, runtime: runtime)
+            }
+        }
+    }
+
+    func clearPrewarmCache(for bottleID: UUID? = nil) {
+        prewarmLock.lock()
+        if let bottleID {
+            prewarmedBottles.remove(bottleID)
+        } else {
+            prewarmedBottles.removeAll()
+        }
+        prewarmLock.unlock()
+    }
+
+    private func runSilentWineWarmup(wineBinaryPath: String, environment: [String: String], workingDirectory: URL) {
+        guard FileManager.default.isExecutableFile(atPath: wineBinaryPath) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: wineBinaryPath)
+        proc.arguments = ["cmd", "/c", "exit"]
+        proc.environment = environment
+        proc.currentDirectoryURL = workingDirectory
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {}
+    }
+
+    /// Low-priority sequential read of core graphics DLLs and primary game binary (capped at 48 MB)
+    /// so macOS Unified Buffer Cache already holds them hot in RAM when the user clicks Play.
+    private func warmPageCache(for bottle: Bottle, runtime: PreparedBottleRuntime) {
+        var candidates: [URL] = [
+            bottle.system32URL.appendingPathComponent("d3d11.dll"),
+            bottle.system32URL.appendingPathComponent("dxgi.dll"),
+            runtime.wineRootURL.appendingPathComponent("lib/wine/x86_64-unix/winemetal.so")
+        ]
+        if let firstExe = bottle.pinnedPrograms.first?.executablePath {
+            let exeURL = URL(fileURLWithPath: firstExe)
+            candidates.append(exeURL)
+            let dir = exeURL.deletingLastPathComponent()
+            for common in ["UnityPlayer.dll", "GameAssembly.dll"] {
+                candidates.append(dir.appendingPathComponent(common))
+            }
+        }
+
+        let maxTotalBytes = 48 * 1024 * 1024
+        var readSoFar = 0
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            guard readSoFar < maxTotalBytes else { break }
+            guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? fh.close() }
+            while readSoFar < maxTotalBytes {
+                let chunk = fh.readData(ofLength: 1024 * 1024)
+                if chunk.isEmpty { break }
+                readSoFar += chunk.count
+            }
         }
     }
 
@@ -419,6 +501,7 @@ final class BottleManager {
     }
 
     func killWineServer(bottle: Bottle, engine: InstalledEngine, settings: AppSettings, log: @escaping @Sendable (LogLevel, String) -> Void) async {
+        clearPrewarmCache(for: bottle.id)
         let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
         let activeBackend: GraphicsBackend = {
             if let data = try? Data(contentsOf: bottle.deployedLayerManifestURL),

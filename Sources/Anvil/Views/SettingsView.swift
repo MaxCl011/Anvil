@@ -14,6 +14,8 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Toggle("Show first-boot notice (first game launch takes longer)", isOn: $appState.settings.showFirstBootNotice)
             }
 
             Section("New Bottle Defaults") {
@@ -111,5 +113,6 @@ struct SettingsView: View {
         .onChange(of: appState.settings.wineDebugLevel) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.autoOpenConsoleOnLaunch) { _, _ in appState.saveSettings() }
         .onChange(of: appState.settings.interfaceMode) { _, _ in appState.saveSettings() }
+        .onChange(of: appState.settings.showFirstBootNotice) { _, _ in appState.saveSettings() }
     }
 }
