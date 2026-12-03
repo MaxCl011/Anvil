@@ -17,6 +17,9 @@
   <img alt="macOS 14 or newer" src="https://img.shields.io/badge/macOS-14%2B-0071E3?style=flat">
   <img alt="SwiftUI Native" src="https://img.shields.io/badge/Swift-SwiftUI-F05138?style=flat">
   <img alt="DirectX 9 to 12 via Metal" src="https://img.shields.io/badge/DirectX%209--12-Apple%20Metal-2EA44F?style=flat">
+  <a href="LICENSE">
+    <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat">
+  </a>
 </p>
 
 <p align="center">
@@ -169,4 +172,6 @@ Anvil stands on the shoulders of the open-source macOS Wine ecosystem:
 - **[`3Shain/dxmt`](https://github.com/3Shain/dxmt)** for Metal-native Direct3D 10/11 translation
 - **Apple** for Metal, Rosetta 2, and the Game Porting Toolkit
 
-Anvil is not affiliated with or endorsed by CodeWeavers, Valve, Epic Games, Blizzard, Electronic Arts, Ubisoft, GOG, Microsoft, or Apple. No proprietary game files or Apple D3DMetal binaries are distributed in this repository.
+Anvil is not affiliated with or endorsed by CodeWeavers, Valve, Epic Games, Blizzard, Electronic Arts, Ubisoft, GOG, Microsoft, or Apple. All product names, trademarks, and brand icons are the property of their respective owners and are used solely to identify official third-party installers. No proprietary game files, Windows binaries, or Apple D3DMetal files are distributed in this repository.
+
+Anvil is open-source software licensed under the [MIT License](LICENSE) and provided **"as is"** without warranty of any kind. Users are responsible for complying with the license terms of any third-party software they download or run (including Apple's Game Porting Toolkit license and game publisher EULAs).
