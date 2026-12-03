@@ -424,18 +424,25 @@ final class BottleManager {
         }
 
         if let steamLaunch {
+            // Do NOT pass -cef-disable-gpu or -cef-disable-gpu-compositing: Chromium/CEF 126 software compositing
+            // never flushes winemac.drv's Cocoa surface, leaving the Steam login/library window pitch black.
+            // DXVK provides full D3D11 FL11_0 + cross-process swapchain support so CEF hardware compositing renders cleanly.
             var steamArgs: [String] = [
-                "-cef-disable-gpu",
-                "-cef-disable-gpu-compositing",
                 "-no-cef-sandbox",
                 "-applaunch",
                 steamLaunch.appID
             ]
             steamArgs.append(contentsOf: effectiveArgs)
             effectiveArgs = steamArgs
+            if resolvedBackend != .dxvk {
+                log(.warning, "Steam CEF renders best on DXVK (Graphics: Auto or DXVK). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
+            }
         } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "steam.exe" {
             if !effectiveArgs.contains(where: { $0.lowercased().contains("cef") }) {
-                effectiveArgs.append(contentsOf: ["-cef-disable-gpu", "-cef-disable-gpu-compositing", "-no-cef-sandbox"])
+                effectiveArgs.append("-no-cef-sandbox")
+            }
+            if resolvedBackend != .dxvk {
+                log(.warning, "Steam CEF renders best on DXVK (Graphics: Auto or DXVK). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
             }
         } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "epicgameslauncher.exe" {
             if !effectiveArgs.contains(where: { $0.lowercased() == "-opengl" || $0.lowercased().hasPrefix("-d3d") }) {

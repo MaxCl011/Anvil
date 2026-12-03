@@ -84,7 +84,7 @@ extension EngineCatalogItem {
         EngineCatalogItem(
             id: "wine-cx-26",
             name: "WineCX 26.3 (CrossOver 26.3 + Wine 11.23)",
-            subtitle: "Prebuilt Wine 11.23 with CrossOver 26.3 patches & D3DMetal forwarding (experimental — Steam UI may draw black on Wine 11)",
+            subtitle: "Prebuilt Wine 11.23 with CrossOver 26.3 patches & D3DMetal forwarding (experimental)",
             badge: "CrossOver 26.3",
             repoOwner: "dappermint",
             repoName: "winecx-gptk",

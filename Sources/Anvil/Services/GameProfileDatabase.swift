@@ -204,15 +204,15 @@ enum GameProfileDatabase {
             id: "steam-client",
             title: "Steam Client",
             exePatterns: ["steam.exe"],
-            recommendedBackend: .dxmt,
+            recommendedBackend: .dxvk,
             recommendedSync: .msync,
             recommendMetalFX: false,
             recommendMetal4: false,
             recommendAVX: true,
-            defaultArgs: "-cef-disable-gpu -cef-disable-gpu-compositing -no-cef-sandbox",
+            defaultArgs: "-no-cef-sandbox",
             extraEnv: [:],
             recommendedVerbs: [],
-            notes: "Runs on DXMT with CEF software compositing so Steam's UI renders reliably without GPU helper crashes."
+            notes: "Runs on DXVK with hardware-accelerated CEF GPU compositing so Steam's login and library windows render cleanly without black screens."
         ),
         GameCompatProfile(
             id: "epic-games-launcher",

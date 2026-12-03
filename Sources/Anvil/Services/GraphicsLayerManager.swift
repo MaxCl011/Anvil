@@ -457,6 +457,9 @@ final class GraphicsLayerManager {
                     reuseStagedDLLs = true
                 }
             } else if !matchesConfig {
+                // Stop any warm wineserver / background helpers from the previous backend or engine
+                // so newly staged DLLs (e.g. switching DXMT -> DXVK for Steam) take effect cleanly.
+                killBottleWineserver(for: bottle, oldManifest: old, engine: engine)
                 cleanDeployedDLLs(old, in: bottle, engine: engine)
                 try? fm.removeItem(at: bottle.deployedLayerManifestURL)
             }
@@ -585,17 +588,22 @@ final class GraphicsLayerManager {
             }
 
         case .dxvk where isDXVKInstalled:
+            let src64 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64").path)
+                ? AnvilPaths.dxvkDir.appendingPathComponent("x64") : AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows")
+            let src32 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x32").path)
+                ? AnvilPaths.dxvkDir.appendingPathComponent("x32") : AnvilPaths.dxvkDir.appendingPathComponent("i386-windows")
             if !reuseStagedDLLs {
-                let src64 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64").path)
-                    ? AnvilPaths.dxvkDir.appendingPathComponent("x64") : AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows")
-                let src32 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x32").path)
-                    ? AnvilPaths.dxvkDir.appendingPathComponent("x32") : AnvilPaths.dxvkDir.appendingPathComponent("i386-windows")
                 deployedSys32 = copyDLLs(from: src64, to: bottle.system32URL)
                 deployedWow64 = copyDLLs(from: src32, to: bottle.syswow64URL)
             }
             let dxvkCacheURL = bottle.url.appendingPathComponent(".dxvk-cache", isDirectory: true)
             try? fm.createDirectory(at: dxvkCacheURL, withIntermediateDirectories: true)
-            env["WINEDLLOVERRIDES"] = "d3d11,d3d10core,dxgi=n,b"
+            // macOS DXVK repacks omit dxgi.dll so Wine's builtin dxgi is used; force dxgi=b when not shipped by DXVK
+            // so stray native dxgi.dll files (e.g. from DXMT or CrossOver) cannot hijack DXVK swapchains.
+            let dxvkShipsDXGI = fm.fileExists(atPath: src64.appendingPathComponent("dxgi.dll").path)
+            env["WINEDLLOVERRIDES"] = dxvkShipsDXGI
+                ? "d3d11,d3d10core,dxgi=n,b"
+                : "d3d11,d3d10core=n,b;dxgi=b"
             env["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
             env["DXVK_STATE_CACHE_PATH"] = dxvkCacheURL.path
             env["DXVK_LOG_LEVEL"] = "none"
@@ -818,6 +826,29 @@ final class GraphicsLayerManager {
             if url.pathExtension.lowercased() == ext { out.append(url) }
         }
         return out
+    }
+
+    private func killBottleWineserver(for bottle: Bottle, oldManifest: DeployedLayerManifest, engine: InstalledEngine) {
+        let fm = FileManager.default
+        let oldIsoServer = isolatedEngineURL(for: bottle, backend: oldManifest.backend)
+            .appendingPathComponent("bin/wineserver").path
+        let candidates = [oldIsoServer, engine.wineserverPath]
+        guard let serverPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else { return }
+
+        var env = ProcessInfo.processInfo.environment
+        env["WINEPREFIX"] = bottle.path
+        env["WINEDEBUG"] = "-all"
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: serverPath)
+        proc.arguments = ["-k"]
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {}
     }
 
     private func cleanDeployedDLLs(_ manifest: DeployedLayerManifest, in bottle: Bottle, engine: InstalledEngine) {
