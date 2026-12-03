@@ -419,6 +419,8 @@ final class BottleManager {
 
         let isMSI = effectiveExecutablePath.lowercased().hasSuffix(".msi")
         var effectiveArgs = arguments
+            .map { $0.replacingOccurrences(of: "\0", with: "") }
+            .filter { !$0.isEmpty }
         if effectiveArgs.isEmpty, let matchedProfile, !matchedProfile.defaultArgs.isEmpty {
             effectiveArgs = Self.parseArguments(matchedProfile.defaultArgs)
         }
@@ -447,6 +449,12 @@ final class BottleManager {
         } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "epicgameslauncher.exe" {
             if !effectiveArgs.contains(where: { $0.lowercased() == "-opengl" || $0.lowercased().hasPrefix("-d3d") }) {
                 effectiveArgs.append("-opengl")
+            }
+        } else if ["ubisoftconnect.exe", "upc.exe", "ubisoftgamelauncher.exe"].contains(
+            URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased()
+        ) {
+            if resolvedBackend != .dxvk {
+                log(.warning, "Ubisoft Connect's 32-bit CEF UI renders best on DXVK (Graphics: Auto or DXVK). Active backend (\(resolvedBackend.displayName)) may draw a blank grey window.")
             }
         }
 
@@ -778,12 +786,13 @@ final class BottleManager {
 
     /// Splits a shell-like argument string respecting single and double quotes
     static func parseArguments(_ raw: String) -> [String] {
+        let cleaned = raw.replacingOccurrences(of: "\0", with: "")
         var result: [String] = []
         var current = ""
         var inDoubleQuotes = false
         var inSingleQuotes = false
 
-        for ch in raw {
+        for ch in cleaned {
             if ch == "\"" && !inSingleQuotes {
                 inDoubleQuotes.toggle()
             } else if ch == "'" && !inDoubleQuotes {

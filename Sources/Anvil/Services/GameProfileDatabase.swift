@@ -227,6 +227,59 @@ enum GameProfileDatabase {
             extraEnv: [:],
             recommendedVerbs: [],
             notes: "Uses -opengl on DXMT to prevent UE4/CEF null-pointer GPU crashes on launch."
+        ),
+        GameCompatProfile(
+            id: "ubisoft-connect",
+            title: "Ubisoft Connect",
+            exePatterns: [
+                "ubisoftconnect.exe",
+                "upc.exe",
+                "ubisoftgamelauncher.exe",
+                "ubisoftgamelauncher64.exe",
+                "ubisoftconnectservicesinstaller.exe"
+            ],
+            recommendedBackend: .dxvk,
+            recommendedSync: .msync,
+            recommendMetalFX: false,
+            recommendMetal4: false,
+            recommendAVX: true,
+            defaultArgs: "",
+            extraEnv: [:],
+            recommendedVerbs: [],
+            notes: "Uses 32-bit + 64-bit DXVK so Ubisoft Connect's 32-bit CEF window renders cleanly instead of drawing a blank dark grey box."
+        ),
+        GameCompatProfile(
+            id: "trackmania",
+            title: "Trackmania",
+            exePatterns: ["trackmania.exe"],
+            recommendedBackend: .dxvk,
+            recommendedSync: .msync,
+            recommendMetalFX: false,
+            recommendMetal4: false,
+            recommendAVX: true,
+            defaultArgs: "",
+            extraEnv: [:],
+            recommendedVerbs: [],
+            notes: "DirectX 11 + Ubisoft Connect — DXVK renders both Ubisoft Connect's 32-bit CEF login window and Trackmania cleanly."
+        ),
+        GameCompatProfile(
+            id: "cef-store-launchers",
+            title: "EA App / Battle.net / GOG Galaxy",
+            exePatterns: [
+                "eadesktop.exe",
+                "battle.net.exe",
+                "battle.net launcher.exe",
+                "galaxyclient.exe"
+            ],
+            recommendedBackend: .dxvk,
+            recommendedSync: .msync,
+            recommendMetalFX: false,
+            recommendMetal4: false,
+            recommendAVX: true,
+            defaultArgs: "",
+            extraEnv: [:],
+            recommendedVerbs: [],
+            notes: "Uses DXVK (32-bit + 64-bit) for reliable Chromium/CEF GPU compositing on macOS."
         )
     ]
 
