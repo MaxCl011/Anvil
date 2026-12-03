@@ -181,7 +181,7 @@ struct SetupWizardSheet: View {
                 welcomeRow(
                     icon: "cpu",
                     title: "Core Engine & DirectX 9–11",
-                    detail: "Installs WineCX 26.3, DXMT, DXVK, and Winetricks automatically."
+                    detail: "Installs Sikarugir Wine 10.0, DXMT, DXVK, and Winetricks automatically."
                 )
                 Divider().padding(.leading, 46)
                 welcomeRow(

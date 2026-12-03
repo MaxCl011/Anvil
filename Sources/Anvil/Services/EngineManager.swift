@@ -125,6 +125,7 @@ final class EngineManager {
         return InstalledEngine(
             id: UUID(),
             catalogID: item.id,
+            releaseTag: resolved.tag,
             name: item.name,
             version: detectedVersion.isEmpty ? versionLabel : detectedVersion,
             installPath: targetDir.path,

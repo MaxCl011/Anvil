@@ -69,22 +69,9 @@ struct EngineCatalogItem: Identifiable, Hashable {
 extension EngineCatalogItem {
     static let catalog: [EngineCatalogItem] = [
         EngineCatalogItem(
-            id: "wine-cx-26",
-            name: "WineCX 26.3 (CrossOver 26.3 + GPTK)",
-            subtitle: "Prebuilt Wine 11.23 with CrossOver 26.3 macOS patches, D3DMetal forwarding, Steam fixes, MSync, SDL2 & Unity video textures (-O3)",
-            badge: "CrossOver 26.3",
-            repoOwner: "dappermint",
-            repoName: "winecx-gptk",
-            releaseTag: nil,
-            assetPrefix: "Libraries",
-            assetSuffix: ".tar.gz",
-            requiresSikarugirFrameworks: false,
-            recommended: true
-        ),
-        EngineCatalogItem(
             id: "wine-sikarugir-10",
             name: "Sikarugir Wine 10.0",
-            subtitle: "Modern Wine 10 gaming build + macOS Frameworks — proven stable fallback for Steam, D3DMetal 4, DXMT & MSync",
+            subtitle: "Proven stable Wine 10 gaming build + macOS Frameworks — full Steam UI, Epic, D3DMetal 4, DXMT & MSync support",
             badge: "Wine 10",
             repoOwner: "Sikarugir-App",
             repoName: "Engines",
@@ -92,6 +79,19 @@ extension EngineCatalogItem {
             assetPrefix: "WS12WineSikarugir10.0",
             assetSuffix: ".tar.xz",
             requiresSikarugirFrameworks: true,
+            recommended: true
+        ),
+        EngineCatalogItem(
+            id: "wine-cx-26",
+            name: "WineCX 26.3 (CrossOver 26.3 + Wine 11.23)",
+            subtitle: "Prebuilt Wine 11.23 with CrossOver 26.3 patches & D3DMetal forwarding (experimental — Steam UI may draw black on Wine 11)",
+            badge: "CrossOver 26.3",
+            repoOwner: "dappermint",
+            repoName: "winecx-gptk",
+            releaseTag: nil,
+            assetPrefix: "Libraries",
+            assetSuffix: ".tar.gz",
+            requiresSikarugirFrameworks: false,
             recommended: false
         ),
         EngineCatalogItem(
@@ -140,6 +140,7 @@ extension EngineCatalogItem {
 struct InstalledEngine: Identifiable, Codable, Hashable {
     let id: UUID
     var catalogID: String?
+    var releaseTag: String? = nil
     var name: String
     var version: String
     var installPath: String     // Root folder in Engines/ or imported path

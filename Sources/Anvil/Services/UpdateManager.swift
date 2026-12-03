@@ -50,12 +50,10 @@ final class UpdateManager {
     ) async -> [ComponentUpdateItem] {
         var results: [ComponentUpdateItem] = []
 
-        // 1. Check each installed catalog engine (and also suggest WineCX 26.3 if not installed yet)
-        var checkedCatalogIDs: Set<String> = []
+        // 1. Check each installed catalog engine
         for engine in engines {
             guard let catID = engine.catalogID,
                   let catalogItem = EngineCatalogItem.catalog.first(where: { $0.id == catID }) else { continue }
-            checkedCatalogIDs.insert(catID)
 
             do {
                 let resolved = try await DownloadManager.shared.resolveGitHubAsset(
@@ -72,11 +70,16 @@ final class UpdateManager {
                     return base == "Libraries" ? resolved.tag : base
                 }()
 
-                let isNewer = !versionsMatch(installed: engine.version, latestTag: resolved.tag, latestAsset: latestLabel)
+                let isNewer = !versionsMatch(
+                    installedVersion: engine.version,
+                    installedTag: engine.releaseTag,
+                    latestTag: resolved.tag,
+                    latestAsset: latestLabel
+                )
                 results.append(ComponentUpdateItem(
                     id: "engine-\(engine.id.uuidString)",
                     name: engine.name,
-                    currentVersion: engine.version,
+                    currentVersion: engine.releaseTag ?? engine.version,
                     latestVersion: latestLabel,
                     detail: isNewer
                         ? "New release \(latestLabel) available from \(catalogItem.repoOwner)/\(catalogItem.repoName)"
@@ -88,31 +91,12 @@ final class UpdateManager {
                 results.append(ComponentUpdateItem(
                     id: "engine-\(engine.id.uuidString)",
                     name: engine.name,
-                    currentVersion: engine.version,
+                    currentVersion: engine.releaseTag ?? engine.version,
                     latestVersion: "Check failed",
                     detail: error.localizedDescription,
                     kind: .engine(engine, catalogItem),
                     state: .failed(error.localizedDescription)
                 ))
-            }
-        }
-
-        // Suggest upgrading to WineCX 26.3 if the user doesn't have it installed yet
-        if let cx26 = EngineCatalogItem.catalog.first(where: { $0.id == "wine-cx-26" }),
-           !checkedCatalogIDs.contains(cx26.id) {
-            if let resolved = try? await DownloadManager.shared.resolveGitHubAsset(
-                owner: cx26.repoOwner, repo: cx26.repoName, tag: cx26.releaseTag,
-                assetPrefix: cx26.assetPrefix, assetSuffix: cx26.assetSuffix
-            ) {
-                results.insert(ComponentUpdateItem(
-                    id: "rec-\(cx26.id)",
-                    name: cx26.name,
-                    currentVersion: "Not installed",
-                    latestVersion: resolved.tag,
-                    detail: "Prebuilt Wine 11.23 + CrossOver 26.3 patches available on GitHub (\(ByteCountFormatter.string(fromByteCount: resolved.asset.size, countStyle: .file)))",
-                    kind: .recommendedEngine(cx26),
-                    state: .updateAvailable
-                ), at: 0)
             }
         }
 
@@ -207,10 +191,18 @@ final class UpdateManager {
         return results
     }
 
-    private func versionsMatch(installed: String, latestTag: String, latestAsset: String) -> Bool {
-        let cur = installed.lowercased()
+    private func versionsMatch(installedVersion: String, installedTag: String?, latestTag: String, latestAsset: String) -> Bool {
         let tag = latestTag.lowercased()
         let asset = latestAsset.lowercased()
+
+        if let installedTag, !installedTag.isEmpty {
+            let stored = installedTag.lowercased()
+            if stored == tag || stored == asset {
+                return true
+            }
+        }
+
+        let cur = installedVersion.lowercased()
         if cur == tag || cur == asset || cur.contains(tag) || cur.contains(asset) {
             return true
         }
@@ -219,6 +211,10 @@ final class UpdateManager {
             return true
         }
         if asset.contains("24.0.7") && cur.contains("24.0.7") {
+            return true
+        }
+        // Handle already-installed WineCX 26.3 (wine-11.23) without a stored releaseTag
+        if installedTag == nil && cur.contains("11.23") && (tag.contains("26.3") || tag.contains("11.23") || tag.contains("4.9")) {
             return true
         }
         return false
