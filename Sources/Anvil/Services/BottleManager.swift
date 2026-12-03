@@ -1,0 +1,526 @@
+import Foundation
+
+final class BottleManager {
+    static let shared = BottleManager()
+    private init() {}
+
+    func loadBottles() -> [Bottle] {
+        guard let data = try? Data(contentsOf: AnvilPaths.bottlesMetadataFile),
+              let bottles = try? JSONDecoder().decode([Bottle].self, from: data) else {
+            return []
+        }
+        return bottles
+    }
+
+    func saveBottles(_ bottles: [Bottle]) {
+        AnvilPaths.ensureDirectoriesExist()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(bottles) {
+            try? data.write(to: AnvilPaths.bottlesMetadataFile, options: .atomic)
+        }
+    }
+
+    /// Builds the full Wine + Graphics + Performance environment for executing inside a bottle
+    func buildEnvironment(
+        for bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        program: ProgramProfile? = nil,
+        wineRootOverride: URL? = nil,
+        wineBinaryOverride: String? = nil,
+        wineserverOverride: String? = nil,
+        extraEnv: [String: String] = [:]
+    ) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let effectiveRoot = wineRootOverride ?? engine.wineRootURL
+        let engineBin = effectiveRoot.appendingPathComponent("bin").path
+        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "\(engineBin):/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+
+        env["WINEPREFIX"] = bottle.path
+        env["WINEARCH"] = "win64"
+        env["WINE"] = wineBinaryOverride ?? engine.wineBinaryPath
+        env["WINESERVER"] = wineserverOverride ?? engine.wineserverPath
+        env["WINEDEBUG"] = settings.wineDebugLevel
+        // Silence noisy 150-line MoltenVK extension dump on every Wine process startup
+        env["MVK_CONFIG_LOG_LEVEL"] = "0"
+
+        // Always provide isolated + stock engine + SharedFrameworks library search paths for direct Rosetta execution
+        let libExt = effectiveRoot.appendingPathComponent("lib/external").path
+        let libRoot = effectiveRoot.appendingPathComponent("lib").path
+        let stockLib = engine.wineRootURL.appendingPathComponent("lib").path
+        let engineParent = engine.wineRootURL.deletingLastPathComponent().path
+        let sharedFW = AnvilPaths.sharedFrameworksDir.path
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = "\(libExt):\(libRoot):\(stockLib):\(engineParent):\(sharedFW):/usr/lib"
+
+        // Synchronization
+        env.removeValue(forKey: "WINEMSYNC")
+        env.removeValue(forKey: "WINEESYNC")
+        switch bottle.syncMode {
+        case .msync:
+            env["WINEMSYNC"] = "1"
+        case .esync:
+            env["WINEESYNC"] = "1"
+        case .none:
+            break
+        }
+
+        // Apple Silicon / Rosetta 2 AVX support (critical for modern DX12 games)
+        if bottle.advertiseAVX {
+            env["ROSETTA_ADVERTISE_AVX"] = "1"
+        }
+
+        // Metal Performance HUD
+        if bottle.metalHUD {
+            env["MTL_HUD_ENABLED"] = "1"
+        } else {
+            env.removeValue(forKey: "MTL_HUD_ENABLED")
+        }
+
+        // Graphics backend specific env
+        for (k, v) in extraEnv {
+            if k == "WINEDLLOVERRIDES", let existing = env[k], !existing.isEmpty {
+                env[k] = "\(existing);\(v)"
+            } else if k == "DYLD_FALLBACK_LIBRARY_PATH", let existing = env[k], !existing.isEmpty {
+                env[k] = "\(v):\(existing)"
+            } else {
+                env[k] = v
+            }
+        }
+
+        // Bottle-level custom env vars
+        for item in bottle.customEnvVars where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+            env[item.key.trimmingCharacters(in: .whitespaces)] = item.value
+        }
+
+        // Program-level custom env vars (highest priority)
+        if let program {
+            for item in program.customEnvVars where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+                env[item.key.trimmingCharacters(in: .whitespaces)] = item.value
+            }
+        }
+
+        return env
+    }
+
+    /// Creates and initializes a new 64-bit Wine prefix with wineboot, Windows version, and Retina settings
+    func createBottle(
+        name: String,
+        engine: InstalledEngine,
+        windowsVersion: WindowsVersion,
+        graphicsBackend: GraphicsBackend,
+        syncMode: SyncMode,
+        settings: AppSettings,
+        log: @escaping @Sendable (LogLevel, String) -> Void,
+        progress: @escaping @Sendable (String, Double?) -> Void
+    ) async throws -> Bottle {
+        AnvilPaths.ensureDirectoriesExist()
+        let safeFolder = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = "\(safeFolder.isEmpty ? "Bottle" : safeFolder)-\(UUID().uuidString.prefix(6))"
+        let bottleURL = AnvilPaths.bottlesDir.appendingPathComponent(folderName, isDirectory: true)
+        try FileManager.default.createDirectory(at: bottleURL, withIntermediateDirectories: true)
+
+        let bottle = Bottle(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            path: bottleURL.path,
+            engineID: engine.id,
+            windowsVersion: windowsVersion,
+            graphicsBackend: graphicsBackend,
+            syncMode: syncMode
+        )
+
+        progress("Initializing Wine prefix (\(name))…", 0.25)
+        log(.info, "Creating bottle '\(bottle.name)' using \(engine.name)…")
+
+        let baseEnv = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        let bootResult = try await ShellRunner.shared.run(
+            executable: engine.wineBinaryPath,
+            arguments: ["wineboot", "--init"],
+            environment: baseEnv,
+            useRosetta: true,
+            onStdout: { line in log(.stdout, line.trimmingCharacters(in: .newlines)) },
+            onStderr: { line in log(.stderr, line.trimmingCharacters(in: .newlines)) }
+        )
+
+        let system32Exists = FileManager.default.fileExists(atPath: bottle.system32URL.path)
+        guard bootResult.exitCode == 0 && system32Exists else {
+            try? FileManager.default.removeItem(at: bottleURL)
+            let detail = bootResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw AnvilError.message(
+                "Failed to initialize bottle with \(engine.name) (exit \(bootResult.exitCode)). "
+                + (detail.isEmpty ? "Wine did not create drive_c/windows/system32." : detail)
+            )
+        }
+
+        progress("Setting Windows version to \(windowsVersion.displayName)…", 0.65)
+        try? await applyWindowsVersion(windowsVersion, bottle: bottle, engine: engine, settings: settings, log: log)
+
+        progress("Staging \(graphicsBackend.displayName) graphics layer (per-bottle)…", 0.85)
+        _ = try? GraphicsLayerManager.shared.prepareBottleRuntime(graphicsBackend, for: bottle, engine: engine, log: log)
+
+        progress("Bottle ready", 1.0)
+        log(.success, "Bottle '\(bottle.name)' initialized at \(bottle.path)")
+        return bottle
+    }
+
+    func applyWindowsVersion(
+        _ version: WindowsVersion,
+        bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async throws {
+        let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        log(.command, "winecfg -v \(version.rawValue)")
+        _ = try await ShellRunner.shared.run(
+            executable: engine.wineBinaryPath,
+            arguments: ["winecfg", "-v", version.rawValue],
+            environment: env,
+            useRosetta: true
+        )
+    }
+
+    func applyRetinaMode(
+        enabled: Bool,
+        bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async throws {
+        let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        let flag = enabled ? "y" : "n"
+        log(.command, "reg add HKCU\\Software\\Wine\\Mac Driver /v RetinaMode /d \(flag)")
+        _ = try await ShellRunner.shared.run(
+            executable: engine.wineBinaryPath,
+            arguments: ["reg", "add", "HKCU\\Software\\Wine\\Mac Driver", "/v", "RetinaMode", "/t", "REG_SZ", "/d", flag, "/f"],
+            environment: env,
+            useRosetta: true
+        )
+    }
+
+    /// Launches a Windows executable (.exe) or installer (.msi) inside the bottle using an isolated per-bottle graphics shim
+    func runExecutable(
+        path: String,
+        arguments: [String] = [],
+        workingDirectory: URL? = nil,
+        bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        program: ProgramProfile? = nil,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async throws -> CommandResult {
+        let matchedProfile = GameProfileDatabase.match(forExecutablePath: path)
+        if let matchedProfile {
+            log(.info, "Matched Game Profile: \(matchedProfile.title) — \(matchedProfile.notes)")
+        }
+
+        let activeBackend = program?.graphicsOverride ?? bottle.graphicsBackend
+        let runtime = try GraphicsLayerManager.shared.prepareBottleRuntime(
+            activeBackend,
+            for: bottle,
+            engine: engine,
+            executablePath: path,
+            log: log
+        )
+        let resolvedBackend = runtime.resolvedBackend
+        var layerEnv = runtime.environment
+
+        if let matchedProfile {
+            for (k, v) in matchedProfile.extraEnv {
+                layerEnv[k] = v
+            }
+        }
+
+        if bottle.autoLoadLocalDLLs, let localOverrides = detectLocalDLLOverrides(forExecutablePath: path) {
+            if let existing = layerEnv["WINEDLLOVERRIDES"], !existing.isEmpty {
+                layerEnv["WINEDLLOVERRIDES"] = "\(existing);\(localOverrides)"
+            } else {
+                layerEnv["WINEDLLOVERRIDES"] = localOverrides
+            }
+            log(.info, "Auto DLL overrides: \(localOverrides)")
+        }
+
+        let env = buildEnvironment(
+            for: bottle,
+            engine: engine,
+            settings: settings,
+            program: program,
+            wineRootOverride: runtime.wineRootURL,
+            wineBinaryOverride: runtime.wineBinaryPath,
+            wineserverOverride: runtime.wineserverPath,
+            extraEnv: layerEnv
+        )
+
+        // Ensure NVIDIA NGX registry path exists once when DLSS -> MetalFX is enabled on D3DMetal
+        if bottle.metalFX && resolvedBackend == .d3dmetal {
+            let ngxMarker = bottle.url.appendingPathComponent(".anvil-ngx-registered")
+            if !FileManager.default.fileExists(atPath: ngxMarker.path) {
+                _ = try? await ShellRunner.shared.run(
+                    executable: runtime.wineBinaryPath,
+                    arguments: [
+                        "reg", "add",
+                        "HKLM\\Software\\NVIDIA Corporation\\Global\\NGXCore",
+                        "/v", "FullPath", "/t", "REG_SZ", "/d", "C:\\windows\\system32", "/f"
+                    ],
+                    environment: env,
+                    useRosetta: true
+                )
+                try? "1".write(to: ngxMarker, atomically: true, encoding: .utf8)
+            }
+        }
+
+        let isMSI = path.lowercased().hasSuffix(".msi")
+        var effectiveArgs = arguments
+        if effectiveArgs.isEmpty, let matchedProfile, !matchedProfile.defaultArgs.isEmpty {
+            effectiveArgs = Self.parseArguments(matchedProfile.defaultArgs)
+        }
+        // On DXMT (without D3DMetal), Steam's CEF GPU compositing hits DXMT's unimplemented shared-surface path
+        if URL(fileURLWithPath: path).lastPathComponent.lowercased() == "steam.exe"
+            && resolvedBackend == .dxmt
+            && !effectiveArgs.contains(where: { $0.lowercased().contains("cef") }) {
+            effectiveArgs.append(contentsOf: ["-cef-disable-gpu", "-cef-disable-gpu-compositing", "-no-cef-sandbox"])
+        }
+        let wineArgs: [String] = isMSI
+            ? ["msiexec", "/i", path] + effectiveArgs
+            : [path] + effectiveArgs
+
+        let workDir = workingDirectory ?? URL(fileURLWithPath: path).deletingLastPathComponent()
+        let effectiveWorkDir = FileManager.default.fileExists(atPath: workDir.path) ? workDir : bottle.driveCURL
+
+        let backendLabel = activeBackend == .auto ? "Auto→\(resolvedBackend.shortBadge)" : resolvedBackend.shortBadge
+        log(.command, "[\(bottle.name) | \(backendLabel) | \(bottle.syncMode.rawValue)] \(wineArgs.joined(separator: " "))")
+
+        let result = try await ShellRunner.shared.run(
+            executable: runtime.wineBinaryPath,
+            arguments: wineArgs,
+            environment: env,
+            workingDirectory: effectiveWorkDir,
+            useRosetta: true,
+            onStdout: { chunk in
+                for line in chunk.split(separator: "\n", omittingEmptySubsequences: true) {
+                    log(.stdout, String(line))
+                }
+            },
+            onStderr: { chunk in
+                for line in chunk.split(separator: "\n", omittingEmptySubsequences: true) {
+                    log(.stderr, String(line))
+                }
+            }
+        )
+
+        for hint in GameDiagnostics.analyzeLaunchOutput(stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode) {
+            log(.warning, hint)
+        }
+        return result
+    }
+
+    func runWineUtility(
+        _ utility: String,
+        bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async throws {
+        let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        log(.command, "[\(bottle.name)] \(utility)")
+        _ = try await ShellRunner.shared.run(
+            executable: engine.wineBinaryPath,
+            arguments: [utility],
+            environment: env,
+            workingDirectory: bottle.driveCURL,
+            useRosetta: true
+        )
+    }
+
+    func gracefulQuitBottle(bottle: Bottle, engine: InstalledEngine, settings: AppSettings, log: @escaping @Sendable (LogLevel, String) -> Void) async {
+        let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        log(.info, "Requesting graceful quit for applications in '\(bottle.name)'…")
+        _ = try? await ShellRunner.shared.run(
+            executable: engine.wineBinaryPath,
+            arguments: ["wineboot", "--end-session"],
+            environment: env,
+            useRosetta: true
+        )
+    }
+
+    func killWineServer(bottle: Bottle, engine: InstalledEngine, settings: AppSettings, log: @escaping @Sendable (LogLevel, String) -> Void) async {
+        let env = buildEnvironment(for: bottle, engine: engine, settings: settings)
+        log(.warning, "Terminating all Wine processes in '\(bottle.name)'…")
+        _ = try? await ShellRunner.shared.run(
+            executable: engine.wineserverPath,
+            arguments: ["-k"],
+            environment: env,
+            useRosetta: true
+        )
+    }
+
+    func cloneBottle(_ source: Bottle, newName: String) throws -> Bottle {
+        let safeFolder = newName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let dstURL = AnvilPaths.bottlesDir.appendingPathComponent("\(safeFolder)-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.copyItem(at: source.url, to: dstURL)
+
+        var cloned = source
+        cloned = Bottle(
+            id: UUID(),
+            name: newName,
+            path: dstURL.path,
+            engineID: source.engineID,
+            windowsVersion: source.windowsVersion,
+            graphicsBackend: source.graphicsBackend,
+            syncMode: source.syncMode,
+            retinaMode: source.retinaMode,
+            metalHUD: source.metalHUD,
+            metalFX: source.metalFX,
+            metalFXScale: source.metalFXScale,
+            enableMetal4: source.enableMetal4,
+            enableDXR: source.enableDXR,
+            maxFPS: source.maxFPS,
+            advertiseAVX: source.advertiseAVX,
+            dxvkAsync: source.dxvkAsync,
+            autoLoadLocalDLLs: source.autoLoadLocalDLLs,
+            customEnvVars: source.customEnvVars,
+            pinnedPrograms: source.pinnedPrograms.map { prog in
+                var updated = prog
+                updated.executablePath = prog.executablePath.replacingOccurrences(of: source.path, with: dstURL.path)
+                return updated
+            },
+            installedVerbs: source.installedVerbs,
+            createdAt: Date(),
+            lastUsedAt: nil
+        )
+        return cloned
+    }
+
+    func deleteBottle(_ bottle: Bottle) throws {
+        if bottle.path.hasPrefix(AnvilPaths.bottlesDir.path),
+           FileManager.default.fileExists(atPath: bottle.path) {
+            try FileManager.default.removeItem(at: bottle.url)
+        }
+    }
+
+    /// Scans Program Files directories inside a bottle to discover installed .exe files
+    func scanInstalledExecutables(in bottle: Bottle) -> [URL] {
+        let fm = FileManager.default
+        let searchRoots = [
+            bottle.driveCURL.appendingPathComponent("Program Files", isDirectory: true),
+            bottle.driveCURL.appendingPathComponent("Program Files (x86)", isDirectory: true),
+            bottle.driveCURL.appendingPathComponent("Games", isDirectory: true)
+        ]
+
+        let ignoredNames: Set<String> = [
+            "unins000.exe", "uninstall.exe", "crashhandler.exe", "crashhandler64.exe",
+            "crashreporter.exe", "vc_redist.x64.exe", "vc_redist.x86.exe", "dxsetup.exe",
+            "steamerrorreporter.exe", "steamerrorreporter64.exe", "streaming_client.exe",
+            "write_minidump.exe", "gldriverquery.exe", "gldriverquery64.exe",
+            "vulkandriverquery.exe", "vulkandriverquery64.exe"
+        ]
+
+        var found: [URL] = []
+        for root in searchRoots where fm.fileExists(atPath: root.path) {
+            guard let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for case let url as URL in enumerator {
+                let relativeComponents = url.pathComponents.count - root.pathComponents.count
+                if relativeComponents > 4 {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if url.pathExtension.lowercased() == "exe" {
+                    let lower = url.lastPathComponent.lowercased()
+                    if !ignoredNames.contains(lower) && !lower.contains("uninst") && !lower.contains("crash") && !lower.contains("helper") {
+                        found.append(url)
+                    }
+                }
+            }
+        }
+        return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.
+    private func detectLocalDLLOverrides(forExecutablePath exePath: String) -> String? {
+        let exeURL = URL(fileURLWithPath: exePath)
+        let dir = exeURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path),
+              let items = try? fm.contentsOfDirectory(atPath: dir.path) else { return nil }
+
+        // Protected graphics DLLs managed by D3DMetal / DXMT / DXVK
+        let protectedGraphics: Set<String> = [
+            "d3d11", "d3d12", "d3d12core", "d3d10", "d3d10core", "dxgi", "winemetal"
+        ]
+
+        // Common Windows proxy/mod/shim DLLs that Wine otherwise satisfies with builtins
+        let knownProxyDLLs: Set<String> = [
+            "winmm", "winhttp", "version", "dinput8", "dsound", "dbghelp", "wsock32",
+            "xinput1_3", "xinput1_4", "onlinefix64", "onlinefix", "steamoverlay64",
+            "steamoverlay", "dnet", "steam_api64", "steam_api", "bink2w64", "binkw64", "cryptsp"
+        ]
+
+        var matched: [String] = []
+        var seen: Set<String> = []
+
+        for file in items where file.lowercased().hasSuffix(".dll") {
+            let base = String(file.dropLast(4))
+            let lower = base.lowercased()
+            if knownProxyDLLs.contains(lower), !protectedGraphics.contains(lower), seen.insert(lower).inserted {
+                matched.append("\(base)=n,b")
+            }
+        }
+
+        // Also parse dlllist.txt if present in the game directory
+        if let dllListName = items.first(where: { $0.lowercased() == "dlllist.txt" }),
+           let content = try? String(contentsOf: dir.appendingPathComponent(dllListName), encoding: .utf8) {
+            for rawLine in content.split(whereSeparator: \.isNewline) {
+                var token = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty, !token.hasPrefix("#"), !token.hasPrefix(";") else { continue }
+                if token.lowercased().hasSuffix(".dll") {
+                    token = String(token.dropLast(4))
+                }
+                let lower = token.lowercased()
+                if !protectedGraphics.contains(lower), seen.insert(lower).inserted {
+                    matched.append("\(token)=n,b")
+                }
+            }
+        }
+
+        return matched.isEmpty ? nil : matched.joined(separator: ";")
+    }
+
+    /// Splits a shell-like argument string respecting single and double quotes
+    static func parseArguments(_ raw: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inDoubleQuotes = false
+        var inSingleQuotes = false
+
+        for ch in raw {
+            if ch == "\"" && !inSingleQuotes {
+                inDoubleQuotes.toggle()
+            } else if ch == "'" && !inDoubleQuotes {
+                inSingleQuotes.toggle()
+            } else if ch.isWhitespace && !inDoubleQuotes && !inSingleQuotes {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+}

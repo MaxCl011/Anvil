@@ -1,0 +1,734 @@
+import Foundation
+
+/// Tracks DLLs staged into a bottle's system32/syswow64 and the active isolated `.anvil-engine` configuration.
+struct DeployedLayerManifest: Codable {
+    var backend: GraphicsBackend
+    var engineID: UUID?
+    var metalFXEnabled: Bool?
+    var deployedSystem32Files: [String]
+    var deployedSyswow64Files: [String]
+}
+
+/// Legacy manifest format used before per-bottle isolation; kept solely to restore stock files on existing engines.
+private struct LegacyEngineOverlayManifest: Codable {
+    var backend: GraphicsBackend
+    var files: [String]
+    var backedUp: [String]
+}
+
+struct PreparedBottleRuntime {
+    let resolvedBackend: GraphicsBackend
+    let wineRootURL: URL
+    let wineBinaryPath: String
+    let wineserverPath: String
+    let environment: [String: String]
+}
+
+final class GraphicsLayerManager {
+    static let shared = GraphicsLayerManager()
+    private init() {}
+
+    func loadMetadata() -> InstalledLayersMetadata {
+        guard let data = try? Data(contentsOf: AnvilPaths.layersMetadataFile),
+              let meta = try? JSONDecoder().decode(InstalledLayersMetadata.self, from: data) else {
+            return InstalledLayersMetadata()
+        }
+        return meta
+    }
+
+    func saveMetadata(_ meta: InstalledLayersMetadata) {
+        AnvilPaths.ensureDirectoriesExist()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(meta) {
+            try? data.write(to: AnvilPaths.layersMetadataFile, options: .atomic)
+        }
+    }
+
+    var isDXMTInstalled: Bool {
+        FileManager.default.fileExists(atPath: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows/d3d11.dll").path)
+    }
+
+    var isDXVKInstalled: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64/d3d11.dll").path)
+            || fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows/d3d11.dll").path)
+    }
+
+    var isD3DMetalInstalled: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: AnvilPaths.d3dmetalDir.appendingPathComponent("lib/external/D3DMetal.framework").path)
+            && fm.fileExists(atPath: AnvilPaths.d3dmetalDir.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll").path)
+    }
+
+    func isBackendAvailable(_ backend: GraphicsBackend) -> Bool {
+        switch backend {
+        case .auto: return true
+        case .d3dmetal: return isD3DMetalInstalled
+        case .dxmt: return isDXMTInstalled
+        case .dxvk: return isDXVKInstalled
+        case .wined3d: return true
+        }
+    }
+
+    /// Returns whether the given Wine engine is ABI-compatible with Apple's D3DMetal `.so` forwarders.
+    func supportsD3DMetal(engine: InstalledEngine?) -> Bool {
+        guard let engine else { return true }
+        let descriptor = "\(engine.catalogID ?? "") \(engine.name) \(engine.version) \(engine.wineRootPath)".lowercased()
+        if descriptor.contains("winecx") || descriptor.contains("crossover") || descriptor.contains("gptk") || descriptor.contains("sikarugir") {
+            return true
+        }
+        if descriptor.contains("staging") || descriptor.contains("devel") || descriptor.contains("wine-11.") {
+            return false
+        }
+        return true
+    }
+
+    /// Resolves `.auto` to the best concrete installed graphics backend using engine, curated game profile, and folder hints.
+    func resolveBackend(
+        _ requested: GraphicsBackend,
+        forEngine engine: InstalledEngine? = nil,
+        forExecutablePath exePath: String? = nil
+    ) -> GraphicsBackend {
+        let canUseD3DMetal = isD3DMetalInstalled && supportsD3DMetal(engine: engine)
+
+        guard requested == .auto else {
+            return isBackendAvailable(requested) ? requested : .wined3d
+        }
+
+        // 1. Check curated per-game compatibility database first
+        if let exePath, let profile = GameProfileDatabase.match(forExecutablePath: exePath) {
+            let preferred = profile.recommendedBackend
+            if preferred == .d3dmetal && canUseD3DMetal { return .d3dmetal }
+            if preferred == .dxmt && isDXMTInstalled { return .dxmt }
+            if preferred == .dxvk && isDXVKInstalled { return .dxvk }
+        }
+
+        // 2. Inspect executable folder for engine/API markers
+        if let exePath {
+            let exeURL = URL(fileURLWithPath: exePath)
+            let dir = exeURL.deletingLastPathComponent()
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            let lowerEntries = Set(entries.map { $0.lowercased() })
+
+            let hasDX12Markers = lowerEntries.contains("d3d12.dll")
+                || lowerEntries.contains("d3d12core.dll")
+                || lowerEntries.contains("dstorage.dll")
+                || lowerEntries.contains("nvngx_dlss.dll")
+                || exeURL.lastPathComponent.lowercased().contains("dx12")
+
+            let hasUnityOrDX11Markers = lowerEntries.contains("unityplayer.dll")
+                || lowerEntries.contains("unitycrashhandler64.exe")
+                || lowerEntries.contains("unitycrashhandler32.exe")
+                || lowerEntries.contains("mono")
+                || lowerEntries.contains("gameassembly.dll")
+
+            let hasLegacyDX9Markers = lowerEntries.contains("d3d9.dll")
+                || lowerEntries.contains("d3dx9_43.dll")
+
+            if hasDX12Markers {
+                if canUseD3DMetal { return .d3dmetal }
+                if isDXMTInstalled { return .dxmt }
+                if isDXVKInstalled { return .dxvk }
+                return .wined3d
+            }
+            if hasUnityOrDX11Markers {
+                if isDXMTInstalled { return .dxmt }
+                if canUseD3DMetal { return .d3dmetal }
+                if isDXVKInstalled { return .dxvk }
+                return .wined3d
+            }
+            if hasLegacyDX9Markers {
+                if isDXVKInstalled { return .dxvk }
+                if isDXMTInstalled { return .dxmt }
+                if canUseD3DMetal { return .d3dmetal }
+                return .wined3d
+            }
+        }
+
+        if canUseD3DMetal { return .d3dmetal }
+        if isDXMTInstalled { return .dxmt }
+        if isDXVKInstalled { return .dxvk }
+        return .wined3d
+    }
+
+    // MARK: - Install DXMT (3Shain/dxmt)
+
+    func installDXMT(
+        log: @escaping @Sendable (LogLevel, String) -> Void,
+        progress: @escaping @Sendable (String, Double?) -> Void
+    ) async throws -> String {
+        AnvilPaths.ensureDirectoriesExist()
+        progress("Fetching latest DXMT release from 3Shain/dxmt…", nil)
+
+        let resolved = try await DownloadManager.shared.resolveGitHubAsset(
+            owner: "3Shain", repo: "dxmt", tag: nil,
+            assetPrefix: "dxmt-", assetSuffix: ".tar.gz"
+        )
+
+        let scratch = try DownloadManager.shared.makeScratchDirectory(label: "dxmt")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let archive = scratch.appendingPathComponent(resolved.asset.name)
+        log(.info, "Downloading DXMT \(resolved.tag) (\(resolved.asset.name))…")
+
+        _ = try await DownloadManager.shared.downloadFile(
+            from: resolved.asset.browserDownloadURL, to: archive, expectedSize: resolved.asset.size
+        ) { frac, _, _ in
+            progress("Downloading DXMT \(resolved.tag)…", frac)
+        }
+
+        let staging = scratch.appendingPathComponent("extract", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+
+        progress("Extracting DXMT \(resolved.tag)…", nil)
+        let res = try await ShellRunner.shared.run(executable: "/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", staging.path])
+        guard res.exitCode == 0 else {
+            throw AnvilError.message("Failed to extract DXMT: \(res.stderr)")
+        }
+
+        let fm = FileManager.default
+        try? fm.removeItem(at: AnvilPaths.dxmtDir)
+        try fm.createDirectory(at: AnvilPaths.dxmtDir, withIntermediateDirectories: true)
+        try copyMatchingSubfolders(from: staging, into: AnvilPaths.dxmtDir, names: ["x86_64-unix", "x86_64-windows", "i386-windows"])
+
+        guard isDXMTInstalled else {
+            throw AnvilError.message("DXMT archive layout was not recognized (x86_64-windows/d3d11.dll missing).")
+        }
+        _ = try? await ShellRunner.shared.run(executable: "/usr/bin/xattr", arguments: ["-drs", "com.apple.quarantine", AnvilPaths.dxmtDir.path])
+
+        var meta = loadMetadata()
+        meta.dxmtVersion = resolved.tag
+        meta.dxmtInstalledAt = Date()
+        saveMetadata(meta)
+        log(.success, "Installed DXMT \(resolved.tag)")
+        return resolved.tag
+    }
+
+    // MARK: - Install DXVK-macOS (Gcenx/DXVK-macOS)
+
+    func installDXVK(
+        log: @escaping @Sendable (LogLevel, String) -> Void,
+        progress: @escaping @Sendable (String, Double?) -> Void
+    ) async throws -> String {
+        AnvilPaths.ensureDirectoriesExist()
+        progress("Fetching DXVK-macOS release…", nil)
+
+        let resolved = try await DownloadManager.shared.resolveGitHubAsset(
+            owner: "Gcenx", repo: "DXVK-macOS", tag: nil,
+            assetPrefix: "dxvk-macOS-", assetSuffix: ".tar.gz",
+            excluding: ["builtin"]
+        )
+
+        let scratch = try DownloadManager.shared.makeScratchDirectory(label: "dxvk")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let archive = scratch.appendingPathComponent(resolved.asset.name)
+        log(.info, "Downloading DXVK \(resolved.tag) (\(resolved.asset.name))…")
+
+        _ = try await DownloadManager.shared.downloadFile(
+            from: resolved.asset.browserDownloadURL, to: archive, expectedSize: resolved.asset.size
+        ) { frac, _, _ in
+            progress("Downloading DXVK \(resolved.tag)…", frac)
+        }
+
+        let staging = scratch.appendingPathComponent("extract", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+
+        progress("Extracting DXVK \(resolved.tag)…", nil)
+        let res = try await ShellRunner.shared.run(executable: "/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", staging.path])
+        guard res.exitCode == 0 else {
+            throw AnvilError.message("Failed to extract DXVK: \(res.stderr)")
+        }
+
+        let fm = FileManager.default
+        try? fm.removeItem(at: AnvilPaths.dxvkDir)
+        try fm.createDirectory(at: AnvilPaths.dxvkDir, withIntermediateDirectories: true)
+        try copyMatchingSubfolders(from: staging, into: AnvilPaths.dxvkDir, names: ["x64", "x32", "x86_64-windows", "i386-windows"])
+
+        guard isDXVKInstalled else {
+            throw AnvilError.message("DXVK archive layout was not recognized (x64/d3d11.dll missing).")
+        }
+        _ = try? await ShellRunner.shared.run(executable: "/usr/bin/xattr", arguments: ["-drs", "com.apple.quarantine", AnvilPaths.dxvkDir.path])
+
+        var meta = loadMetadata()
+        meta.dxvkVersion = resolved.tag
+        meta.dxvkInstalledAt = Date()
+        saveMetadata(meta)
+        log(.success, "Installed DXVK \(resolved.tag)")
+        return resolved.tag
+    }
+
+    // MARK: - Import Apple Game Porting Toolkit / D3DMetal DMG
+
+    func importD3DMetalDMG(
+        dmgURL: URL,
+        log: @escaping @Sendable (LogLevel, String) -> Void,
+        progress: @escaping @Sendable (String, Double?) -> Void
+    ) async throws -> String {
+        AnvilPaths.ensureDirectoriesExist()
+        var mounted: [URL] = []
+        defer {
+            for mp in mounted.reversed() {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                p.arguments = ["detach", mp.path, "-force", "-quiet"]
+                try? p.run()
+                p.waitUntilExit()
+                try? FileManager.default.removeItem(at: mp)
+            }
+        }
+
+        func mount(_ image: URL) async throws -> URL {
+            let mp = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("anvil-gptk-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: mp, withIntermediateDirectories: true)
+            log(.command, "hdiutil attach \"\(image.lastPathComponent)\"")
+            let r = try await ShellRunner.shared.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["attach", image.path, "-nobrowse", "-readonly", "-noverify", "-mountpoint", mp.path]
+            )
+            guard r.exitCode == 0 else {
+                try? FileManager.default.removeItem(at: mp)
+                throw AnvilError.message("Could not mount \(image.lastPathComponent): \(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            mounted.append(mp)
+            return mp
+        }
+
+        progress("Mounting \(dmgURL.lastPathComponent)…", nil)
+        var root = try await mount(dmgURL)
+        var redistLib = locateRedistLib(in: root)
+
+        if redistLib == nil {
+            let nested = findFiles(withExtension: "dmg", under: root, maxDepth: 2)
+                .sorted { a, _ in a.lastPathComponent.localizedCaseInsensitiveContains("evaluation") }
+            guard let inner = nested.first else {
+                throw AnvilError.message("This DMG doesn't contain D3DMetal. Pick Apple's \"Game Porting Toolkit\" DMG (or the \"Evaluation environment for Windows games\" DMG inside it).")
+            }
+            progress("Mounting nested \(inner.lastPathComponent)…", nil)
+            log(.info, "Found nested image: \(inner.lastPathComponent)")
+            root = try await mount(inner)
+            redistLib = locateRedistLib(in: root)
+        }
+
+        guard let libDir = redistLib else {
+            throw AnvilError.message("D3DMetal.framework was not found in \(dmgURL.lastPathComponent).")
+        }
+
+        progress("Copying D3DMetal and Wine forwarders…", 0.5)
+        let fm = FileManager.default
+        let target = AnvilPaths.d3dmetalDir.appendingPathComponent("lib", isDirectory: true)
+        try? fm.removeItem(at: AnvilPaths.d3dmetalDir)
+        try fm.createDirectory(at: AnvilPaths.d3dmetalDir, withIntermediateDirectories: true)
+        try fm.copyItem(at: libDir, to: target)
+
+        guard isD3DMetalInstalled else {
+            throw AnvilError.message("GPTK layout not recognized (expected redist/lib/wine/x86_64-windows/d3d11.dll).")
+        }
+
+        var version = dmgURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: " ")
+        let plistCandidates = [
+            target.appendingPathComponent("external/D3DMetal.framework/Resources/Info.plist"),
+            target.appendingPathComponent("external/D3DMetal.framework/Versions/A/Resources/Info.plist")
+        ]
+        for plist in plistCandidates {
+            if let dict = NSDictionary(contentsOf: plist), let v = dict["CFBundleShortVersionString"] as? String {
+                version = "D3DMetal \(v)"
+                break
+            }
+        }
+
+        var meta = loadMetadata()
+        meta.d3dmetalVersion = version
+        meta.d3dmetalInstalledAt = Date()
+        meta.d3dmetalSourceDMG = dmgURL.lastPathComponent
+        saveMetadata(meta)
+
+        progress("Imported \(version)", 1.0)
+        log(.success, "Imported \(version) from \(dmgURL.lastPathComponent)")
+        return version
+    }
+
+    // MARK: - Per-Bottle Isolated Graphics Layer & Runtime Staging
+
+    /// Restores any legacy shared-engine overlay left from older Anvil versions so shared engines stay 100% stock & read-only.
+    func restoreLegacyEngineOverlayIfNeeded(engine: InstalledEngine) {
+        let fm = FileManager.default
+        let manifestURL = engine.wineRootURL.appendingPathComponent(".anvil-overlay.json")
+        let backup = engine.wineRootURL.appendingPathComponent(".anvil-backup", isDirectory: true)
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(LegacyEngineOverlayManifest.self, from: data) else {
+            return
+        }
+        let engineLib = engine.wineRootURL.appendingPathComponent("lib", isDirectory: true)
+        let backedUpSet = Set(manifest.backedUp)
+        for rel in manifest.files {
+            let dst = engineLib.appendingPathComponent(rel)
+            try? fm.removeItem(at: dst)
+            if backedUpSet.contains(rel) {
+                let bak = backup.appendingPathComponent(rel)
+                if fm.fileExists(atPath: bak.path) {
+                    try? fm.moveItem(at: bak, to: dst)
+                }
+            }
+        }
+        try? fm.removeItem(at: manifestURL)
+        try? fm.removeItem(at: backup)
+    }
+
+    /// Prepares a completely isolated per-bottle `.anvil-engine` symlink shim + system32/syswow64 DLL staging + verified MetalFX/DXR/FPS env vars.
+    /// The shared Wine engine in `Anvil/Engines/` is NEVER modified, so multiple bottles can run D3DMetal and DXMT simultaneously.
+    func prepareBottleRuntime(
+        _ requestedBackend: GraphicsBackend,
+        for bottle: Bottle,
+        engine: InstalledEngine,
+        executablePath: String? = nil,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) throws -> PreparedBottleRuntime {
+        restoreLegacyEngineOverlayIfNeeded(engine: engine)
+
+        let backend = resolveBackend(requestedBackend, forEngine: engine, forExecutablePath: executablePath)
+        if requestedBackend == .auto {
+            log(.info, "Graphics Auto selected \(backend.displayName) for \(engine.name) (isolated per-bottle)")
+        } else if requestedBackend == .d3dmetal && !supportsD3DMetal(engine: engine) {
+            log(.warning, "D3DMetal may crash on \(engine.name); use Sikarugir Wine 10.0, WineCX 24, or GPTK 3.0 Wine.")
+        } else if requestedBackend != backend {
+            log(.warning, "\(requestedBackend.displayName) is not installed — falling back to \(backend.displayName).")
+        }
+
+        // 1. Clean any DLLs a previous backend placed in this bottle's system32/syswow64
+        if let oldData = try? Data(contentsOf: bottle.deployedLayerManifestURL),
+           let old = try? JSONDecoder().decode(DeployedLayerManifest.self, from: oldData),
+           old.backend != backend || old.engineID != engine.id || old.metalFXEnabled != bottle.metalFX {
+            cleanDeployedDLLs(old, in: bottle, engine: engine)
+            try? FileManager.default.removeItem(at: bottle.deployedLayerManifestURL)
+        }
+
+        // 2. Build isolated per-bottle `.anvil-engine` symlink tree (zero disk bloat, zero shared-engine mutation)
+        let isolatedRoot = try buildIsolatedEngineTree(for: bottle, engine: engine, backend: backend)
+        let wineBinName = engine.wineBinaryURL.lastPathComponent
+        let wineBinaryPath = isolatedRoot.appendingPathComponent("bin/\(wineBinName)").path
+        let wineserverPath = isolatedRoot.appendingPathComponent("bin/wineserver").path
+
+        var env: [String: String] = [:]
+        var deployedSys32: [String] = []
+        var deployedWow64: [String] = []
+        let fm = FileManager.default
+
+        switch backend {
+        case .d3dmetal where isD3DMetalInstalled:
+            let d3dmWin64 = AnvilPaths.d3dmetalDir.appendingPathComponent("lib/wine/x86_64-windows")
+            deployedSys32 = copyDLLs(from: d3dmWin64, to: bottle.system32URL)
+
+            let extDir = isolatedRoot.appendingPathComponent("lib/external").path
+            let isoLib = isolatedRoot.appendingPathComponent("lib").path
+            let engineParent = engine.wineRootURL.deletingLastPathComponent().path
+            env["DYLD_FALLBACK_LIBRARY_PATH"] = "\(extDir):\(isoLib):\(engineParent):\(AnvilPaths.sharedFrameworksDir.path):/usr/lib"
+
+            // Verified D3DMetal 4.0 env vars
+            if bottle.enableMetal4 {
+                env["D3DM_MTL4"] = "1"
+            }
+            if bottle.enableDXR {
+                env["D3DM_SUPPORT_DXR"] = "1"
+            }
+            if bottle.maxFPS > 0 {
+                env["D3DM_MAX_FPS"] = "\(bottle.maxFPS)"
+            }
+            if bottle.metalHUD {
+                env["D3DM_SHOW_HUD_STATS"] = "1"
+            }
+
+            // Real DLSS -> MetalFX Upscaling & Frame Generation bridge
+            if bottle.metalFX {
+                env["D3DM_ENABLE_METALFX"] = "1"
+                env["WINE_ENABLE_NVAPI"] = "1"
+                env["D3DM_NVNGX_PATH"] = isolatedRoot.appendingPathComponent("lib/wine/x86_64-windows").path
+                // Expose nvngx-on-metalfx.dll as nvngx.dll & _nvngx.dll in system32 for Streamline / DLSS discovery
+                let nvngxSrc = d3dmWin64.appendingPathComponent("nvngx-on-metalfx.dll")
+                if fm.fileExists(atPath: nvngxSrc.path) {
+                    for alias in ["nvngx.dll", "_nvngx.dll"] {
+                        let dst = bottle.system32URL.appendingPathComponent(alias)
+                        try? fm.removeItem(at: dst)
+                        if (try? fm.copyItem(at: nvngxSrc, to: dst)) != nil {
+                            deployedSys32.append(alias)
+                        }
+                    }
+                }
+                env["WINEDLLOVERRIDES"] = "nvapi64,nvngx,_nvngx=n,b"
+                log(.info, "DLSS → MetalFX Upscaling & Frame Generation active (D3DM_ENABLE_METALFX=1, NVAPI + NGX staged)")
+            }
+
+        case .dxmt where isDXMTInstalled:
+            deployedSys32 = copyDLLs(from: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows"), to: bottle.system32URL)
+            deployedWow64 = copyDLLs(from: AnvilPaths.dxmtDir.appendingPathComponent("i386-windows"), to: bottle.syswow64URL)
+
+            // Persistent per-bottle DXMT Metal shader cache (eliminates "Failed to set Metal cache path")
+            try? fm.createDirectory(at: bottle.dxmtCacheURL, withIntermediateDirectories: true)
+            env["DXMT_SHADER_CACHE"] = "1"
+            env["DXMT_SHADER_CACHE_PATH"] = bottle.dxmtCacheURL.path
+
+            var dxmtConfigParts: [String] = []
+            if bottle.metalFX {
+                env["DXMT_METALFX_SPATIAL_SWAPCHAIN"] = "1"
+                env["DXMT_ENABLE_NVEXT"] = "1"
+                env["WINE_ENABLE_NVAPI"] = "1"
+                let clampedScale = max(1.0, min(2.0, bottle.metalFXScale))
+                dxmtConfigParts.append(String(format: "d3d11.metalSpatialUpscaleFactor=%.2f", clampedScale))
+                log(.info, String(format: "DXMT MetalFX Spatial Upscaling active (%.2fx)", clampedScale))
+            }
+            if bottle.maxFPS > 0 {
+                dxmtConfigParts.append("d3d11.preferredMaxFrameRate=\(bottle.maxFPS)")
+            }
+            if !dxmtConfigParts.isEmpty {
+                env["DXMT_CONFIG"] = dxmtConfigParts.joined(separator: ";")
+            }
+
+        case .dxvk where isDXVKInstalled:
+            let src64 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64").path)
+                ? AnvilPaths.dxvkDir.appendingPathComponent("x64") : AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows")
+            let src32 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x32").path)
+                ? AnvilPaths.dxvkDir.appendingPathComponent("x32") : AnvilPaths.dxvkDir.appendingPathComponent("i386-windows")
+            deployedSys32 = copyDLLs(from: src64, to: bottle.system32URL)
+            deployedWow64 = copyDLLs(from: src32, to: bottle.syswow64URL)
+            env["WINEDLLOVERRIDES"] = "d3d11,d3d10core,dxgi=n,b"
+            env["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
+            if bottle.dxvkAsync { env["DXVK_ASYNC"] = "1" }
+            if bottle.metalHUD { env["DXVK_HUD"] = "fps,gpuload,memory" }
+
+        default:
+            break
+        }
+
+        let manifest = DeployedLayerManifest(
+            backend: backend,
+            engineID: engine.id,
+            metalFXEnabled: bottle.metalFX,
+            deployedSystem32Files: deployedSys32,
+            deployedSyswow64Files: deployedWow64
+        )
+        if let data = try? JSONEncoder().encode(manifest) {
+            try? data.write(to: bottle.deployedLayerManifestURL, options: .atomic)
+        }
+
+        return PreparedBottleRuntime(
+            resolvedBackend: backend,
+            wineRootURL: isolatedRoot,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            environment: env
+        )
+    }
+
+    /// Creates `<bottle>/.anvil-engine/` as a lightweight symlink mirror of `engine.wineRootURL`,
+    /// overriding only the bottle's selected graphics backend DLLs & Unix `.so` / frameworks.
+    private func buildIsolatedEngineTree(for bottle: Bottle, engine: InstalledEngine, backend: GraphicsBackend) throws -> URL {
+        let fm = FileManager.default
+        let isoRoot = bottle.isolatedEngineURL
+        let stockRoot = engine.wineRootURL
+
+        // Rebuild cleanly (takes ~2ms since everything is symlinks)
+        if fm.fileExists(atPath: isoRoot.path) {
+            try fm.removeItem(at: isoRoot)
+        }
+        try fm.createDirectory(at: isoRoot, withIntermediateDirectories: true)
+
+        // Link top-level entries of stock wineRoot except `bin` and `lib`
+        // (`bin` uses APFS hard links so Wine's realpath(argv[0]) resolves inside `<bottle>/.anvil-engine/`)
+        let topEntries = (try? fm.contentsOfDirectory(at: stockRoot, includingPropertiesForKeys: nil)) ?? []
+        for entry in topEntries {
+            let name = entry.lastPathComponent
+            if name == "lib" || name == "bin" || name.hasPrefix(".anvil-") { continue }
+            try fm.createSymbolicLink(at: isoRoot.appendingPathComponent(name), withDestinationURL: entry)
+        }
+
+        // Create real `bin/` with APFS hard-linked binaries (0 extra bytes) so Wine anchors its dll path to `.anvil-engine/`
+        let isoBin = isoRoot.appendingPathComponent("bin", isDirectory: true)
+        let stockBin = stockRoot.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: isoBin, withIntermediateDirectories: true)
+        let binEntries = (try? fm.contentsOfDirectory(at: stockBin, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? []
+        for entry in binEntries {
+            let dst = isoBin.appendingPathComponent(entry.lastPathComponent)
+            let isSym = (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+            if isSym {
+                if let target = try? fm.destinationOfSymbolicLink(atPath: entry.path) {
+                    try? fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)
+                }
+            } else {
+                do {
+                    try fm.linkItem(at: entry, to: dst)
+                } catch {
+                    try? fm.copyItem(at: entry, to: dst)
+                }
+            }
+        }
+
+        // Link SharedFrameworks into bottle root so wineserver's @loader_path/../../ always resolves
+        let engineParent = stockRoot.deletingLastPathComponent()
+        if let parentDylibs = try? fm.contentsOfDirectory(at: engineParent, includingPropertiesForKeys: nil) {
+            for item in parentDylibs where item.pathExtension == "dylib" || item.pathExtension == "framework" {
+                let dst = bottle.url.appendingPathComponent(item.lastPathComponent)
+                // Keep bottle root clean — rely on DYLD_FALLBACK_LIBRARY_PATH + isoLib links below
+                _ = dst
+            }
+        }
+
+        // Mirror `lib/` entries, keeping `lib/wine` real so we can override DLLs/Unix modules per-bottle
+        let isoLib = isoRoot.appendingPathComponent("lib", isDirectory: true)
+        let stockLib = stockRoot.appendingPathComponent("lib", isDirectory: true)
+        try fm.createDirectory(at: isoLib, withIntermediateDirectories: true)
+
+        let libEntries = (try? fm.contentsOfDirectory(at: stockLib, includingPropertiesForKeys: nil)) ?? []
+        for entry in libEntries {
+            let name = entry.lastPathComponent
+            if name == "wine" || name == "external" { continue }
+            try? fm.createSymbolicLink(at: isoLib.appendingPathComponent(name), withDestinationURL: entry)
+        }
+
+        // Mirror `lib/wine/` subdirectories (x86_64-windows, i386-windows, x86_64-unix, etc.) with per-file symlinks
+        let isoWine = isoLib.appendingPathComponent("wine", isDirectory: true)
+        let stockWine = stockLib.appendingPathComponent("wine", isDirectory: true)
+        try fm.createDirectory(at: isoWine, withIntermediateDirectories: true)
+
+        let wineSubdirs = (try? fm.contentsOfDirectory(at: stockWine, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        for sub in wineSubdirs {
+            let name = sub.lastPathComponent
+            let isDir = (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let dstSub = isoWine.appendingPathComponent(name, isDirectory: isDir)
+            if isDir && (name == "x86_64-windows" || name == "i386-windows" || name == "x86_64-unix") {
+                try fm.createDirectory(at: dstSub, withIntermediateDirectories: true)
+                let files = (try? fm.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)) ?? []
+                for file in files {
+                    let dstFile = dstSub.appendingPathComponent(file.lastPathComponent)
+                    if name == "x86_64-unix" && file.lastPathComponent == "ntdll.so" {
+                        // Hard-link ntdll.so (0 extra bytes on APFS) so dladdr() anchors dll_dir inside `.anvil-engine/`
+                        do {
+                            try fm.linkItem(at: file, to: dstFile)
+                        } catch {
+                            try? fm.copyItem(at: file, to: dstFile)
+                        }
+                    } else {
+                        try? fm.createSymbolicLink(at: dstFile, withDestinationURL: file)
+                    }
+                }
+            } else {
+                try? fm.createSymbolicLink(at: dstSub, withDestinationURL: sub)
+            }
+        }
+
+        // Overlay this bottle's chosen backend symlinks ONLY inside `<bottle>/.anvil-engine/lib/`
+        switch backend {
+        case .d3dmetal where isD3DMetalInstalled:
+            let d3dmLib = AnvilPaths.d3dmetalDir.appendingPathComponent("lib", isDirectory: true)
+            let d3dmExt = d3dmLib.appendingPathComponent("external", isDirectory: true)
+            if fm.fileExists(atPath: d3dmExt.path) {
+                try? fm.createSymbolicLink(at: isoLib.appendingPathComponent("external"), withDestinationURL: d3dmExt)
+            }
+            symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
+            symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-unix"), into: isoWine.appendingPathComponent("x86_64-unix"))
+
+        case .dxmt where isDXMTInstalled:
+            symlinkOverlayFiles(from: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
+            symlinkOverlayFiles(from: AnvilPaths.dxmtDir.appendingPathComponent("i386-windows"), into: isoWine.appendingPathComponent("i386-windows"))
+            symlinkOverlayFiles(from: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-unix"), into: isoWine.appendingPathComponent("x86_64-unix"))
+
+        default:
+            // Stock engine external folder if it had one
+            let stockExt = stockLib.appendingPathComponent("external")
+            if fm.fileExists(atPath: stockExt.path) {
+                try? fm.createSymbolicLink(at: isoLib.appendingPathComponent("external"), withDestinationURL: stockExt)
+            }
+        }
+
+        return isoRoot
+    }
+
+    private func symlinkOverlayFiles(from sourceDir: URL, into destDir: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceDir.path) else { return }
+        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let items = (try? fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)) ?? []
+        for item in items {
+            let dst = destDir.appendingPathComponent(item.lastPathComponent)
+            try? fm.removeItem(at: dst)
+            try? fm.createSymbolicLink(at: dst, withDestinationURL: item)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func locateRedistLib(in root: URL) -> URL? {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return nil }
+        for case let url as URL in enumerator {
+            if url.lastPathComponent == "D3DMetal.framework" {
+                return url.deletingLastPathComponent().deletingLastPathComponent()
+            }
+            if url.pathExtension == "framework" || url.pathExtension == "app" || url.lastPathComponent == "gptk-sample" {
+                enumerator.skipDescendants()
+            }
+        }
+        return nil
+    }
+
+    private func findFiles(withExtension ext: String, under root: URL, maxDepth: Int) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
+        var out: [URL] = []
+        for case let url as URL in enumerator {
+            if enumerator.level > maxDepth { enumerator.skipDescendants(); continue }
+            if url.pathExtension.lowercased() == ext { out.append(url) }
+        }
+        return out
+    }
+
+    private func cleanDeployedDLLs(_ manifest: DeployedLayerManifest, in bottle: Bottle, engine: InstalledEngine) {
+        let fm = FileManager.default
+        let engineWin64 = engine.wineRootURL.appendingPathComponent("lib/wine/x86_64-windows")
+        let engineWin32 = engine.wineRootURL.appendingPathComponent("lib/wine/i386-windows")
+
+        for (files, dir, builtinDir) in [
+            (manifest.deployedSystem32Files, bottle.system32URL, engineWin64),
+            (manifest.deployedSyswow64Files, bottle.syswow64URL, engineWin32)
+        ] {
+            for filename in files {
+                let target = dir.appendingPathComponent(filename)
+                try? fm.removeItem(at: target)
+                let builtin = builtinDir.appendingPathComponent(filename)
+                if fm.fileExists(atPath: builtin.path) {
+                    try? fm.copyItem(at: builtin, to: target)
+                }
+            }
+        }
+    }
+
+    private func copyDLLs(from sourceDir: URL, to destDir: URL) -> [String] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceDir.path) else { return [] }
+        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        var copied: [String] = []
+        let files = (try? fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension.lowercased() == "dll" {
+            let dst = destDir.appendingPathComponent(file.lastPathComponent)
+            try? fm.removeItem(at: dst)
+            if (try? fm.copyItem(at: file, to: dst)) != nil {
+                copied.append(file.lastPathComponent)
+            }
+        }
+        return copied
+    }
+
+    private func copyMatchingSubfolders(from root: URL, into destination: URL, names: [String]) throws {
+        let fm = FileManager.default
+        let targetSet = Set(names)
+        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+
+        for case let item as URL in enumerator where targetSet.contains(item.lastPathComponent) {
+            let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                let dst = destination.appendingPathComponent(item.lastPathComponent)
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: item, to: dst)
+                enumerator.skipDescendants()
+            }
+        }
+    }
+}

@@ -1,0 +1,84 @@
+import SwiftUI
+import AppKit
+
+@main
+struct AnvilApp: App {
+    @StateObject private var appState = AppState()
+
+    var body: some Scene {
+        WindowGroup {
+            MainView()
+                .environmentObject(appState)
+                .frame(minWidth: 880, minHeight: 580)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+        }
+        .defaultSize(width: 1100, height: 700)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Bottle…") {
+                    appState.showCreateBottleSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+
+            CommandMenu("Forge") {
+                Button("Run Executable in Selected Bottle…") {
+                    if let bottle = appState.selectedBottle {
+                        appState.runExecutablePicker(in: bottle)
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(appState.selectedBottle == nil)
+
+                Divider()
+
+                Button("Engines & Graphics Layers") {
+                    appState.selection = .enginesAndLayers
+                }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+
+                Button("Quick Setup Wizard…") {
+                    appState.buildInitialSetupChecklist()
+                    appState.showSetupWizard = true
+                }
+
+                Button("Check for Updates…") {
+                    appState.checkForUpdates(openSheet: true)
+                }
+                .keyboardShortcut("u", modifiers: .command)
+
+                Button("Game Launchers") {
+                    appState.selection = .launchers
+                }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+
+                Button("Live Console") {
+                    appState.selection = .console
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Quit All Applications") {
+                    appState.quitAllApplications()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                if appState.quitRequested {
+                    Button("Force Quit All Applications") {
+                        appState.forceQuitAllApplications()
+                    }
+                    .keyboardShortcut("k", modifiers: [.command, .option])
+                }
+            }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(appState)
+        }
+    }
+}

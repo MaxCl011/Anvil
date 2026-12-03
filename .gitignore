@@ -1,0 +1,12 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+build/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# macOS clutter
+.DS_Store
+*.swp
+*~
