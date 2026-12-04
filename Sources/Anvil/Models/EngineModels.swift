@@ -4,6 +4,7 @@ import Foundation
 enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
     case auto = "auto"
     case d3dmetal = "d3dmetal"
+    case mullion = "mullion"
     case dxmt = "dxmt"
     case dxvk = "dxvk"
     case wined3d = "wined3d"
@@ -14,6 +15,7 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .auto: return "Auto (Recommended)"
         case .d3dmetal: return "D3DMetal"
+        case .mullion: return "Mullion"
         case .dxmt: return "DXMT"
         case .dxvk: return "DXVK + MoltenVK"
         case .wined3d: return "WineD3D"
@@ -24,6 +26,7 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .auto: return "Auto"
         case .d3dmetal: return "D3DMetal"
+        case .mullion: return "Mullion"
         case .dxmt: return "DXMT"
         case .dxvk: return "DXVK"
         case .wined3d: return "WineD3D"
@@ -32,8 +35,9 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .auto: return "Automatically selects the best installed layer (DXMT for Unity/DX11, D3DMetal for DX12/AAA, with DXVK & WineD3D fallback)"
-        case .d3dmetal: return "DirectX 11 & 12 → Apple Metal (Best for modern AAA DX12 games)"
+        case .auto: return "Automatically selects the best installed layer (D3DMetal or Mullion for DX12, DXMT for Unity/DX11, with DXVK & WineD3D fallback)"
+        case .d3dmetal: return "DirectX 11 & 12 → Apple Metal (Best performance, stability & DLSS Frame Gen for AAA DX12)"
+        case .mullion: return "DirectX 10, 11 & 12 → Apple Metal (Free open-source DX12 out of the box; upgrade to Apple D3DMetal for best AAA performance)"
         case .dxmt: return "DirectX 10 & 11 → Apple Metal (Open source, low overhead for DX11 & Unity)"
         case .dxvk: return "DirectX 9–11 → Vulkan → Metal (Great compatibility for older DX9–11)"
         case .wined3d: return "Built-in OpenGL/Vulkan fallback (Legacy DirectX 7–9 titles)"
@@ -44,6 +48,7 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .auto: return "Smart Metal Selection"
         case .d3dmetal: return "Apple Metal (DX11/12)"
+        case .mullion: return "Open Metal (DX10/11/12)"
         case .dxmt: return "Apple Metal (DX10/11)"
         case .dxvk: return "Vulkan → Metal (DX9–11)"
         case .wined3d: return "OpenGL / Builtin"
@@ -162,6 +167,8 @@ struct InstalledEngine: Identifiable, Codable, Hashable {
 
 /// Metadata tracking installed graphics translation layers
 struct InstalledLayersMetadata: Codable {
+    var mullionVersion: String?
+    var mullionInstalledAt: Date?
     var dxmtVersion: String?
     var dxmtInstalledAt: Date?
     var dxvkVersion: String?

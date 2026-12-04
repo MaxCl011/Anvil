@@ -35,6 +35,18 @@ final class BottleManager {
         extraEnv: [String: String] = [:]
     ) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        // Strip Xcode / host debugger DYLD injection vars so Rosetta Wine & Steam processes never inherit
+        // libViewDebuggerSupport / MainThreadChecker / IDE framework overrides.
+        for key in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "DYLD_FALLBACK_FRAMEWORK_PATH",
+            "DYLD_IMAGE_SUFFIX",
+            "NSUnbufferedIO"
+        ] {
+            env.removeValue(forKey: key)
+        }
         let effectiveRoot = wineRootOverride ?? engine.wineRootURL
         let engineBin = effectiveRoot.appendingPathComponent("bin").path
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -239,6 +251,14 @@ final class BottleManager {
                 sampleExePath = nil
             }
 
+            // Repair HKCU\Software\Wow6432Node\Valve -> Software\Valve #link before starting wineserver
+            self.ensureSteamWow64RegistryLinkIfNeeded(
+                for: bottle,
+                wineserverPath: engine.wineserverPath,
+                environment: self.buildEnvironment(for: bottle, engine: engine, settings: settings),
+                log: { _, _ in }
+            )
+
             guard let runtime = try? GraphicsLayerManager.shared.prepareBottleRuntime(
                 prewarmBackend,
                 for: bottle,
@@ -326,6 +346,194 @@ final class BottleManager {
         }
     }
 
+    private func syncSteamCEFIsolationRegistry(
+        for bottle: Bottle,
+        runtime: PreparedBottleRuntime,
+        environment: [String: String],
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async {
+        let fm = FileManager.default
+        let stampURL = bottle.url.appendingPathComponent(".anvil-steam-cef-reg-mode")
+        let currentStamp = (try? String(contentsOf: stampURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let desiredStamp: String
+        let regBody: String?
+
+        if runtime.steamCEFIsolationActive {
+            desiredStamp = "metal-cef-dxvk-native"
+            // Clear global d3d11/d3d12/dxgi overrides so ALL games load the bottle's full builtin
+            // D3DMetal / Mullion / DXMT DLLs from `.anvil-engine-<backend>/lib/wine/x86_64-windows/`,
+            // while ONLY `steamwebhelper.exe` loads native DXVK d3d11/d3d10core/dxgi from `cef.win64/`.
+            regBody = """
+            Windows Registry Editor Version 5.00\r
+            \r
+            [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r
+            "d3d11"=-\r
+            "d3d10core"=-\r
+            "dxgi"=-\r
+            "d3d12"=-\r
+            "d3d12core"=-\r
+            \r
+            [HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\steamwebhelper.exe\\DllOverrides]\r
+            "d3d11"="native"\r
+            "d3d10core"="native"\r
+            "dxgi"="native"\r
+            "d3d12"="disabled"\r
+            "d3d12core"="disabled"\r
+            """
+        } else if !currentStamp.isEmpty && currentStamp != "default" {
+            desiredStamp = "default"
+            regBody = """
+            Windows Registry Editor Version 5.00\r
+            \r
+            [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r
+            "d3d11"=-\r
+            "d3d10core"=-\r
+            "dxgi"=-\r
+            "d3d12"=-\r
+            "d3d12core"=-\r
+            \r
+            [-HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\steamwebhelper.exe\\DllOverrides]\r
+            """
+        } else {
+            return
+        }
+
+        guard currentStamp != desiredStamp, let regBody else { return }
+
+        let tempDir = bottle.driveCURL.appendingPathComponent("windows/temp", isDirectory: true)
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let regFileURL = tempDir.appendingPathComponent("anvil-cef-overrides.reg")
+        defer { try? fm.removeItem(at: regFileURL) }
+
+        do {
+            try regBody.write(to: regFileURL, atomically: true, encoding: .utf8)
+            var regEnv = environment
+            regEnv["WINEDEBUG"] = "-all"
+            let res = try await ShellRunner.shared.run(
+                executable: runtime.wineBinaryPath,
+                arguments: ["regedit", "/S", "C:\\windows\\temp\\anvil-cef-overrides.reg"],
+                environment: regEnv,
+                workingDirectory: bottle.driveCURL,
+                useRosetta: true
+            )
+            if res.exitCode == 0 {
+                try? desiredStamp.write(to: stampURL, atomically: true, encoding: .utf8)
+            } else {
+                log(.warning, "Could not update Steam CEF DLL overrides in Wine registry (exit \(res.exitCode)).")
+            }
+        } catch {
+            log(.warning, "Failed to write Steam CEF registry overrides: \(error.localizedDescription)")
+        }
+    }
+
+    /// Repairs bottles where `HKCU\Software\Wow6432Node` exists (e.g. migrated from CrossOver) by linking
+    /// `HKCU\Software\Wow6432Node\Valve` -> `HKCU\Software\Valve` via a native Wine registry `#link`.
+    /// Without this, 64-bit `steam_api64.dll` (opening `Valve\Steam\ActiveProcess` with `KEY_WOW64_32KEY`)
+    /// never falls back to `HKCU\Software\Valve\Steam` and fails with "Unable to initialize SteamAPI".
+    private func ensureSteamWow64RegistryLinkIfNeeded(
+        for bottle: Bottle,
+        wineserverPath: String,
+        environment: [String: String],
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) {
+        guard GraphicsLayerManager.shared.findSteamCEFDirectory(in: bottle) != nil else { return }
+        let userRegURL = bottle.url.appendingPathComponent("user.reg")
+        guard let initialText = try? String(contentsOf: userRegURL, encoding: .utf8) else { return }
+
+        // Only needed if HKCU\Software\Wow6432Node exists in this bottle's registry
+        guard initialText.range(of: "[Software\\\\Wow6432Node\\\\", options: .caseInsensitive) != nil else {
+            return
+        }
+
+        // Fast-path: already linked properly
+        if hasValidWow64ValveLink(in: initialText) {
+            return
+        }
+
+        // Flush and stop wineserver so our user.reg #link edit is loaded cleanly instead of overwritten
+        if FileManager.default.isExecutableFile(atPath: wineserverPath) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: wineserverPath)
+            proc.arguments = ["-k"]
+            proc.environment = environment
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+            proc.waitUntilExit()
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+
+        guard let text = try? String(contentsOf: userRegURL, encoding: .utf8),
+              !hasValidWow64ValveLink(in: text) else { return }
+
+        // Detect user SID root from header: `;; All keys relative to REGISTRY\\User\\S-1-5-21-...`
+        var baseNT = "\\Registry\\User\\S-1-5-21-0-0-0-1000"
+        if let regex = try? NSRegularExpression(pattern: ";;\\s*All keys relative to\\s+(\\S+)", options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           match.numberOfRanges >= 2,
+           let range = Range(match.range(at: 1), in: text) {
+            var rawBase = String(text[range]).replacingOccurrences(of: "\\\\", with: "\\")
+            if !rawBase.hasPrefix("\\") { rawBase = "\\" + rawBase }
+            if rawBase.lowercased().hasPrefix("\\registry\\") {
+                rawBase = "\\Registry\\" + rawBase.dropFirst("\\registry\\".count)
+            }
+            baseNT = rawBase
+        }
+
+        let targetPath = baseNT + "\\Software\\Valve"
+        let utf16Bytes: [UInt8] = targetPath.utf16.flatMap { unit -> [UInt8] in
+            [UInt8(unit & 0xFF), UInt8((unit >> 8) & 0xFF)]
+        }
+        let hexString = utf16Bytes.map { String(format: "%02x", $0) }.joined(separator: ",")
+
+        // Strip any existing [Software\\Wow6432Node\\Valve...] sections
+        var outputLines: [String] = []
+        var skipping = false
+        for line in text.components(separatedBy: "\n") {
+            if line.hasPrefix("[") {
+                let lower = line.lowercased()
+                skipping = lower.hasPrefix("[software\\\\wow6432node\\\\valve]")
+                    || lower.hasPrefix("[software\\\\wow6432node\\\\valve\\\\")
+            }
+            if !skipping {
+                outputLines.append(line)
+            }
+        }
+
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let linkBlock = """
+
+        [Software\\\\Wow6432Node\\\\Valve] \(timestamp)
+        #link
+        "SymbolicLinkValue"=hex(6):\(hexString)
+
+        """
+        let updated = outputLines.joined(separator: "\n") + linkBlock
+        do {
+            try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+            clearPrewarmCache(for: bottle.id)
+            log(.info, "Linked HKCU\\Software\\Wow6432Node\\Valve → HKCU\\Software\\Valve so 64-bit SteamAPI games detect Steam.")
+        } catch {
+            log(.warning, "Could not update Steam Wow6432Node registry link: \(error.localizedDescription)")
+        }
+    }
+
+    private func hasValidWow64ValveLink(in userRegText: String) -> Bool {
+        let lines = userRegText.components(separatedBy: "\n")
+        for (i, line) in lines.enumerated() {
+            if line.lowercased().hasPrefix("[software\\\\wow6432node\\\\valve]") {
+                let window = lines[(i + 1)..<min(lines.count, i + 6)]
+                let hasLinkTag = window.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "#link" }
+                let hasSymVal = window.contains { $0.contains("\"SymbolicLinkValue\"=hex(6):") }
+                if hasLinkTag && hasSymVal {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func ensureWarmWineserver(wineserverPath: String, environment: [String: String], persistSeconds: Int = 180) {
         guard FileManager.default.isExecutableFile(atPath: wineserverPath) else { return }
         let proc = Process()
@@ -363,11 +571,20 @@ final class BottleManager {
         }
 
         let activeBackend = program?.graphicsOverride ?? bottle.graphicsBackend
+        let backendHintPath: String = {
+            if activeBackend == .auto, steamLaunch != nil {
+                let gameResolved = GraphicsLayerManager.shared.resolveBackend(.auto, forEngine: engine, forExecutablePath: path)
+                if gameResolved == .mullion || gameResolved == .d3dmetal {
+                    return path
+                }
+            }
+            return effectiveExecutablePath
+        }()
         let runtime = try GraphicsLayerManager.shared.prepareBottleRuntime(
             activeBackend,
             for: bottle,
             engine: engine,
-            executablePath: effectiveExecutablePath,
+            executablePath: backendHintPath,
             log: log
         )
         let resolvedBackend = runtime.resolvedBackend
@@ -399,8 +616,27 @@ final class BottleManager {
             extraEnv: layerEnv
         )
 
-        // Ensure NVIDIA NGX registry path exists once when DLSS -> MetalFX is enabled on D3DMetal
-        if bottle.metalFX && resolvedBackend == .d3dmetal {
+        // Sync per-process Wine DllOverrides so steamwebhelper.exe uses DXVK + builtin DXGI
+        // while games in a Mullion bottle load Mullion's native DX10/11/12 DLLs from system32.
+        await syncSteamCEFIsolationRegistry(
+            for: bottle,
+            runtime: runtime,
+            environment: env,
+            log: log
+        )
+
+        // Ensure HKCU\Software\Wow6432Node\Valve is a live Wine registry #link to HKCU\Software\Valve
+        // whenever HKCU\Software\Wow6432Node exists (e.g. CrossOver-migrated bottles), so 64-bit steam_api64.dll
+        // (KEY_WOW64_32KEY) always reads steam.exe's live ActiveProcess PID and SteamClientDll64.
+        ensureSteamWow64RegistryLinkIfNeeded(
+            for: bottle,
+            wineserverPath: runtime.wineserverPath,
+            environment: env,
+            log: log
+        )
+
+        // Ensure NVIDIA NGX registry path exists once when DLSS -> MetalFX is enabled on D3DMetal or Mullion
+        if bottle.metalFX && (resolvedBackend == .d3dmetal || resolvedBackend == .mullion) {
             let ngxMarker = bottle.url.appendingPathComponent(".anvil-ngx-registered")
             if !FileManager.default.fileExists(atPath: ngxMarker.path) {
                 _ = try? await ShellRunner.shared.run(
@@ -436,15 +672,15 @@ final class BottleManager {
             ]
             steamArgs.append(contentsOf: effectiveArgs)
             effectiveArgs = steamArgs
-            if resolvedBackend != .dxvk {
-                log(.warning, "Steam CEF renders best on DXVK (Graphics: Auto or DXVK). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
+            if resolvedBackend != .dxvk && !runtime.steamCEFIsolationActive {
+                log(.warning, "Steam CEF renders best on DXVK or Mullion (with DXVK CEF isolation). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
             }
         } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "steam.exe" {
             if !effectiveArgs.contains(where: { $0.lowercased().contains("cef") }) {
                 effectiveArgs.append("-no-cef-sandbox")
             }
-            if resolvedBackend != .dxvk {
-                log(.warning, "Steam CEF renders best on DXVK (Graphics: Auto or DXVK). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
+            if resolvedBackend != .dxvk && !runtime.steamCEFIsolationActive {
+                log(.warning, "Steam CEF renders best on DXVK or Mullion (with DXVK CEF isolation). Active backend (\(resolvedBackend.displayName)) may draw a black Steam window.")
             }
         } else if URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased() == "epicgameslauncher.exe" {
             if !effectiveArgs.contains(where: { $0.lowercased() == "-opengl" || $0.lowercased().hasPrefix("-d3d") }) {
@@ -561,6 +797,12 @@ final class BottleManager {
             environment: env,
             useRosetta: true
         )
+        if GraphicsLayerManager.shared.findSteamCEFDirectory(in: bottle) != nil {
+            _ = try? await ShellRunner.shared.run(
+                executable: "/usr/bin/pkill",
+                arguments: ["-9", "-if", "steamwebhelper\\.exe|steam\\.exe"]
+            )
+        }
     }
 
     /// Terminates a single running game/program cleanly by PID and executable name.
@@ -678,21 +920,23 @@ final class BottleManager {
         guard let commonRange = lowerPath.range(of: "/steamapps/common/") else { return nil }
 
         let fm = FileManager.default
-        let exeURL = URL(fileURLWithPath: path)
-        let gameDir = exeURL.deletingLastPathComponent()
-        let entries = (try? fm.contentsOfDirectory(atPath: gameDir.path)) ?? []
-        let lowerEntries = Set(entries.map { $0.lowercased() })
-
-        // Only route through Steam if the game actually links Steamworks (`steam_api*.dll`)
-        guard lowerEntries.contains("steam_api.dll") || lowerEntries.contains("steam_api64.dll") else {
-            return nil
-        }
 
         // Extract steamapps folder and the top-level installdir under steamapps/common/
         let steamappsPath = String(path[..<commonRange.lowerBound]) + "/steamapps"
         let afterCommon = String(path[commonRange.upperBound...])
         guard let installDir = afterCommon.split(separator: "/").first.map(String.init),
               !installDir.isEmpty else { return nil }
+
+        let installRootURL = URL(fileURLWithPath: steamappsPath, isDirectory: true)
+            .appendingPathComponent("common", isDirectory: true)
+            .appendingPathComponent(installDir, isDirectory: true)
+
+        // Only route through Steam if the game links Steamworks (`steam_api*.dll` or `steam_appid.txt`)
+        // anywhere inside its install tree (Unreal Engine puts it in Engine/Binaries/ThirdParty/Steamworks/,
+        // Unity puts it in *_Data/Plugins/x86_64/, etc.).
+        guard containsSteamworksRuntime(in: installRootURL) else {
+            return nil
+        }
 
         let steamappsURL = URL(fileURLWithPath: steamappsPath, isDirectory: true)
         let steamDirURL = steamappsURL.deletingLastPathComponent()
@@ -732,6 +976,35 @@ final class BottleManager {
             }
         }
         return nil
+    }
+
+    private func containsSteamworksRuntime(in installRoot: URL) -> Bool {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: installRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+
+        let skipDirs: Set<String> = [
+            "content", "paks", "movies", "video", "videos", "audio", "sound", "sounds",
+            "localization", "locales", "streamingassets", "resources", "textures", "shaders",
+            "saved", "logs", "docs", "manuals", "artbook", "soundtrack"
+        ]
+        let baseDepth = installRoot.pathComponents.count
+
+        for case let url as URL in enumerator {
+            let depth = url.pathComponents.count - baseDepth
+            let name = url.lastPathComponent.lowercased()
+            if name == "steam_api.dll" || name == "steam_api64.dll" || name == "steam_appid.txt" {
+                return true
+            }
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir && (depth >= 6 || skipDirs.contains(name)) {
+                enumerator.skipDescendants()
+            }
+        }
+        return false
     }
 
     /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.

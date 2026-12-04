@@ -3,11 +3,15 @@ import Foundation
 struct GitHubRelease: Decodable {
     let tagName: String
     let name: String?
+    let draft: Bool?
+    let prerelease: Bool?
     let assets: [GitHubAsset]
 
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
         case name
+        case draft
+        case prerelease
         case assets
     }
 }
@@ -90,17 +94,24 @@ final class DownloadManager {
 
     private init() {}
 
-    /// Resolves a GitHub release (latest or specific tag) and picks the newest matching asset.
+    /// Resolves a GitHub release (latest or specific tag, optionally including pre-releases) and picks the newest matching asset.
     func resolveGitHubAsset(
         owner: String,
         repo: String,
         tag: String?,
         assetPrefix: String,
         assetSuffix: String,
-        excluding: [String] = []
+        excluding: [String] = [],
+        includePrereleases: Bool = false
     ) async throws -> (tag: String, asset: GitHubAsset) {
-        let urlString = tag.map { "https://api.github.com/repos/\(owner)/\(repo)/releases/tags/\($0)" }
-            ?? "https://api.github.com/repos/\(owner)/\(repo)/releases/latest"
+        let urlString: String
+        if let tag {
+            urlString = "https://api.github.com/repos/\(owner)/\(repo)/releases/tags/\(tag)"
+        } else if includePrereleases {
+            urlString = "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10"
+        } else {
+            urlString = "https://api.github.com/repos/\(owner)/\(repo)/releases/latest"
+        }
 
         guard let url = URL(string: urlString) else {
             throw AnvilError.message("Invalid GitHub release URL: \(urlString)")
@@ -117,23 +128,35 @@ final class DownloadManager {
             throw AnvilError.message("GitHub API returned HTTP \(status) for \(owner)/\(repo)\(hint)")
         }
 
-        let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-        let matches = release.assets.filter { asset in
-            asset.name.hasPrefix(assetPrefix)
-                && asset.name.hasSuffix(assetSuffix)
-                && !excluding.contains(where: { asset.name.contains($0) })
-        }
-
         // Compare only the variable part between prefix and suffix, numerically and literally,
         // so "_7" > "_2" > "" (base build) and "v0.80" > "v0.9".
         func variablePart(_ name: String) -> String {
             String(name.dropFirst(assetPrefix.count).dropLast(assetSuffix.count))
         }
-        let sorted = matches.sorted {
-            variablePart($0.name).compare(variablePart($1.name), options: [.numeric, .literal]) == .orderedDescending
+
+        func pickBestAsset(in release: GitHubRelease) -> GitHubAsset? {
+            let matches = release.assets.filter { asset in
+                asset.name.hasPrefix(assetPrefix)
+                    && asset.name.hasSuffix(assetSuffix)
+                    && !excluding.contains(where: { asset.name.contains($0) })
+            }
+            return matches.sorted {
+                variablePart($0.name).compare(variablePart($1.name), options: [.numeric, .literal]) == .orderedDescending
+            }.first
         }
 
-        guard let best = sorted.first else {
+        if tag == nil && includePrereleases {
+            let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+            for release in releases where release.draft != true {
+                if let best = pickBestAsset(in: release) {
+                    return (release.tagName, best)
+                }
+            }
+            throw AnvilError.message("No matching release asset (\(assetPrefix)*\(assetSuffix)) found in \(owner)/\(repo).")
+        }
+
+        let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+        guard let best = pickBestAsset(in: release) else {
             throw AnvilError.message("No matching release asset (\(assetPrefix)*\(assetSuffix)) found in \(owner)/\(repo).")
         }
         return (release.tagName, best)

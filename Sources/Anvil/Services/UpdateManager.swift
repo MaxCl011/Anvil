@@ -4,6 +4,7 @@ struct ComponentUpdateItem: Identifiable {
     enum Kind {
         case engine(InstalledEngine, EngineCatalogItem)
         case recommendedEngine(EngineCatalogItem)
+        case mullion
         case dxmt
         case dxvk
         case winetricks
@@ -100,7 +101,40 @@ final class UpdateManager {
             }
         }
 
-        // 2. Check DXMT (3Shain/dxmt)
+        // 2. Check Mullion (dttdrv/mullion — Open-Source DX10/11/12 -> Metal)
+        do {
+            let resolved = try await DownloadManager.shared.resolveGitHubAsset(
+                owner: "dttdrv", repo: "mullion", tag: nil,
+                assetPrefix: "mullion-", assetSuffix: ".tar.gz",
+                includePrereleases: true
+            )
+            let isInstalled = GraphicsLayerManager.shared.isMullionInstalled
+            let current = isInstalled ? (layers.mullionVersion ?? "Installed") : "Not installed"
+            let needsUpdate = !isInstalled || current != resolved.tag
+            results.append(ComponentUpdateItem(
+                id: "layer-mullion",
+                name: "Mullion (DirectX 10/11/12 → Metal)",
+                currentVersion: current,
+                latestVersion: resolved.tag,
+                detail: needsUpdate
+                    ? (isInstalled ? "Update to \(resolved.tag) from dttdrv/mullion" : "Install \(resolved.tag) from dttdrv/mullion")
+                    : "Up to date (\(resolved.tag))",
+                kind: .mullion,
+                state: needsUpdate ? .updateAvailable : .upToDate
+            ))
+        } catch {
+            results.append(ComponentUpdateItem(
+                id: "layer-mullion",
+                name: "Mullion (DirectX 10/11/12 → Metal)",
+                currentVersion: layers.mullionVersion ?? "Unknown",
+                latestVersion: "Check failed",
+                detail: error.localizedDescription,
+                kind: .mullion,
+                state: .failed(error.localizedDescription)
+            ))
+        }
+
+        // 3. Check DXMT (3Shain/dxmt)
         do {
             let resolved = try await DownloadManager.shared.resolveGitHubAsset(
                 owner: "3Shain", repo: "dxmt", tag: nil,
@@ -129,15 +163,16 @@ final class UpdateManager {
             ))
         }
 
-        // 3. Check DXVK (Gcenx/DXVK-macOS)
+        // 4. Check DXVK (Gcenx/DXVK-macOS — v1.10.3-20230507 includes native x64/x32 dxgi.dll for Steam CEF isolation)
         do {
             let resolved = try await DownloadManager.shared.resolveGitHubAsset(
-                owner: "Gcenx", repo: "DXVK-macOS", tag: nil,
+                owner: "Gcenx", repo: "DXVK-macOS", tag: "v1.10.3-20230507",
                 assetPrefix: "dxvk-macOS-", assetSuffix: ".tar.gz",
                 excluding: ["builtin"]
             )
+            let isComplete = GraphicsLayerManager.shared.hasDXVKFullDXGI
             let current = GraphicsLayerManager.shared.isDXVKInstalled ? (layers.dxvkVersion ?? "Installed") : "Not installed"
-            let needsUpdate = !GraphicsLayerManager.shared.isDXVKInstalled || current != resolved.tag
+            let needsUpdate = !isComplete || current != resolved.tag
             results.append(ComponentUpdateItem(
                 id: "layer-dxvk",
                 name: "DXVK + MoltenVK (DirectX 9–11)",

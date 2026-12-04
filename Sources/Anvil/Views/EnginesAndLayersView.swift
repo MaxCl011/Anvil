@@ -127,6 +127,11 @@ struct EnginesAndLayersView: View {
                             }
                             .controlSize(.small)
                             .disabled(appState.isBusy("d3dmetal"))
+
+                            Button("Guide") {
+                                appState.openD3DMetalUpgradeGuide()
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -141,6 +146,43 @@ struct EnginesAndLayersView: View {
                         }
                     }
                     return true
+                }
+
+                // Mullion (dttdrv/mullion)
+                layerCard(
+                    title: "Mullion",
+                    role: "DirectX 10, 11 & 12 → Metal (Open Source)",
+                    description: GraphicsLayerManager.shared.isD3DMetalInstalled
+                        ? "Free open-source DX10/11/12 → Metal translation layer auto-installed and updated from dttdrv/mullion."
+                        : "Free open-source DX10/11/12 → Metal installed automatically with zero Apple login. Upgrade to Apple D3DMetal for best AAA DX12 performance & Frame Gen.",
+                    installedVersion: GraphicsLayerManager.shared.isMullionInstalled
+                        ? (appState.layers.mullionVersion ?? "Installed")
+                        : nil,
+                    highlightBorder: false
+                ) {
+                    HStack(spacing: 8) {
+                        Button {
+                            appState.installMullion()
+                        } label: {
+                            Label(
+                                appState.isBusy("mullion")
+                                    ? "Installing…"
+                                    : (GraphicsLayerManager.shared.isMullionInstalled ? "Update Mullion" : "Install Mullion"),
+                                systemImage: "arrow.down.circle"
+                            )
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.isBusy("mullion"))
+
+                        if !GraphicsLayerManager.shared.isD3DMetalInstalled {
+                            Button("Upgrade to D3DMetal…") {
+                                appState.openD3DMetalUpgradeGuide()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AnvilTheme.ember)
+                            .controlSize(.small)
+                        }
+                    }
                 }
 
                 // DXMT (3Shain/dxmt)

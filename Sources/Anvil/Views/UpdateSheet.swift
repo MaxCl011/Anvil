@@ -186,7 +186,7 @@ struct UpdateSheet: View {
             return appState.appUpdateStatus.isEmpty ? "Updating Anvil…" : appState.appUpdateStatus
         }
         if appState.isCheckingUpdates {
-            return "Checking Anvil app, Wine engines, DXMT, DXVK, Winetricks, and Apple GPTK…"
+            return "Checking Anvil app, Wine engines, Mullion, DXMT, DXVK, Winetricks, and Apple GPTK…"
         }
         if appState.isInstallingUpdates {
             return "Installing engine and layer updates…"

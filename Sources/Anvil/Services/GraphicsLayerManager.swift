@@ -10,6 +10,8 @@ struct DeployedLayerManifest: Codable {
     var deployedSystem32Files: [String]
     var deployedSyswow64Files: [String]
     var deployedSystem32Sizes: [String: UInt64]?
+    var deployedSteamCEFDir: String? = nil
+    var deployedSteamCEFFiles: [String]? = nil
 }
 
 /// Legacy manifest format used before per-bottle isolation; kept solely to restore stock files on existing engines.
@@ -25,6 +27,7 @@ struct PreparedBottleRuntime {
     let wineBinaryPath: String
     let wineserverPath: String
     let environment: [String: String]
+    let steamCEFIsolationActive: Bool
 }
 
 final class GraphicsLayerManager {
@@ -48,6 +51,13 @@ final class GraphicsLayerManager {
         }
     }
 
+    var isMullionInstalled: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows/d3d12.dll").path)
+            && fm.fileExists(atPath: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows/winemetal.dll").path)
+            && fm.fileExists(atPath: AnvilPaths.mullionDir.appendingPathComponent("x86_64-unix/winemetal.so").path)
+    }
+
     var isDXMTInstalled: Bool {
         FileManager.default.fileExists(atPath: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows/d3d11.dll").path)
     }
@@ -56,6 +66,14 @@ final class GraphicsLayerManager {
         let fm = FileManager.default
         return fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64/d3d11.dll").path)
             || fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows/d3d11.dll").path)
+    }
+
+    var hasDXVKFullDXGI: Bool {
+        let fm = FileManager.default
+        return (fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64/d3d11.dll").path)
+                && fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64/dxgi.dll").path))
+            || (fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows/d3d11.dll").path)
+                && fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows/dxgi.dll").path))
     }
 
     var isD3DMetalInstalled: Bool {
@@ -68,6 +86,7 @@ final class GraphicsLayerManager {
         switch backend {
         case .auto: return true
         case .d3dmetal: return isD3DMetalInstalled
+        case .mullion: return isMullionInstalled
         case .dxmt: return isDXMTInstalled
         case .dxvk: return isDXVKInstalled
         case .wined3d: return true
@@ -96,13 +115,26 @@ final class GraphicsLayerManager {
         let canUseD3DMetal = isD3DMetalInstalled && supportsD3DMetal(engine: engine)
 
         guard requested == .auto else {
-            return isBackendAvailable(requested) ? requested : .wined3d
+            if isBackendAvailable(requested) {
+                return requested
+            }
+            if requested == .d3dmetal && isMullionInstalled {
+                return .mullion
+            }
+            return .wined3d
         }
 
         // 1. Check curated per-game compatibility database first
         if let exePath, let profile = GameProfileDatabase.match(forExecutablePath: exePath) {
             let preferred = profile.recommendedBackend
-            if preferred == .d3dmetal && canUseD3DMetal { return .d3dmetal }
+            if preferred == .d3dmetal {
+                if canUseD3DMetal { return .d3dmetal }
+                if isMullionInstalled { return .mullion }
+            }
+            if preferred == .mullion {
+                if isMullionInstalled { return .mullion }
+                if canUseD3DMetal { return .d3dmetal }
+            }
             if preferred == .dxmt && isDXMTInstalled { return .dxmt }
             if preferred == .dxvk && isDXVKInstalled { return .dxvk }
         }
@@ -131,12 +163,14 @@ final class GraphicsLayerManager {
 
             if hasDX12Markers {
                 if canUseD3DMetal { return .d3dmetal }
+                if isMullionInstalled { return .mullion }
                 if isDXMTInstalled { return .dxmt }
                 if isDXVKInstalled { return .dxvk }
                 return .wined3d
             }
             if hasUnityOrDX11Markers {
                 if isDXMTInstalled { return .dxmt }
+                if isMullionInstalled { return .mullion }
                 if canUseD3DMetal { return .d3dmetal }
                 if isDXVKInstalled { return .dxvk }
                 return .wined3d
@@ -144,15 +178,74 @@ final class GraphicsLayerManager {
             if hasLegacyDX9Markers {
                 if isDXVKInstalled { return .dxvk }
                 if isDXMTInstalled { return .dxmt }
+                if isMullionInstalled { return .mullion }
                 if canUseD3DMetal { return .d3dmetal }
                 return .wined3d
             }
         }
 
         if canUseD3DMetal { return .d3dmetal }
+        if isMullionInstalled { return .mullion }
         if isDXMTInstalled { return .dxmt }
         if isDXVKInstalled { return .dxvk }
         return .wined3d
+    }
+
+    // MARK: - Install Mullion (dttdrv/mullion — Open-Source DirectX 10/11/12 → Metal)
+
+    func installMullion(
+        log: @escaping @Sendable (LogLevel, String) -> Void,
+        progress: @escaping @Sendable (String, Double?) -> Void
+    ) async throws -> String {
+        AnvilPaths.ensureDirectoriesExist()
+        progress("Fetching latest Mullion release from dttdrv/mullion…", nil)
+
+        let resolved = try await DownloadManager.shared.resolveGitHubAsset(
+            owner: "dttdrv", repo: "mullion", tag: nil,
+            assetPrefix: "mullion-", assetSuffix: ".tar.gz",
+            includePrereleases: true
+        )
+
+        let scratch = try DownloadManager.shared.makeScratchDirectory(label: "mullion")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let archive = scratch.appendingPathComponent(resolved.asset.name)
+        log(.info, "Downloading Mullion \(resolved.tag) (\(resolved.asset.name))…")
+
+        _ = try await DownloadManager.shared.downloadFile(
+            from: resolved.asset.browserDownloadURL, to: archive, expectedSize: resolved.asset.size
+        ) { frac, _, _ in
+            progress("Downloading Mullion \(resolved.tag)…", frac)
+        }
+
+        let staging = scratch.appendingPathComponent("extract", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+
+        progress("Extracting Mullion \(resolved.tag)…", nil)
+        let res = try await ShellRunner.shared.run(executable: "/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", staging.path])
+        guard res.exitCode == 0 else {
+            throw AnvilError.message("Failed to extract Mullion: \(res.stderr)")
+        }
+
+        let fm = FileManager.default
+        try? fm.removeItem(at: AnvilPaths.mullionDir)
+        try fm.createDirectory(at: AnvilPaths.mullionDir, withIntermediateDirectories: true)
+        try copyMatchingSubfolders(
+            from: staging,
+            into: AnvilPaths.mullionDir,
+            names: ["x86_64-unix", "x86_64-windows", "i386-windows", "aarch64-unix", "aarch64-windows"]
+        )
+
+        guard isMullionInstalled else {
+            throw AnvilError.message("Mullion archive layout was not recognized (x86_64-windows/d3d12.dll or winemetal.so missing).")
+        }
+        _ = try? await ShellRunner.shared.run(executable: "/usr/bin/xattr", arguments: ["-drs", "com.apple.quarantine", AnvilPaths.mullionDir.path])
+
+        var meta = loadMetadata()
+        meta.mullionVersion = resolved.tag
+        meta.mullionInstalledAt = Date()
+        saveMetadata(meta)
+        log(.success, "Installed Mullion \(resolved.tag) (Open-Source DX10/11/12 → Metal)")
+        return resolved.tag
     }
 
     // MARK: - Install DXMT (3Shain/dxmt)
@@ -217,7 +310,7 @@ final class GraphicsLayerManager {
         progress("Fetching DXVK-macOS release…", nil)
 
         let resolved = try await DownloadManager.shared.resolveGitHubAsset(
-            owner: "Gcenx", repo: "DXVK-macOS", tag: nil,
+            owner: "Gcenx", repo: "DXVK-macOS", tag: "v1.10.3-20230507",
             assetPrefix: "dxvk-macOS-", assetSuffix: ".tar.gz",
             excluding: ["builtin"]
         )
@@ -401,10 +494,15 @@ final class GraphicsLayerManager {
         // 1. Check whether the bottle's isolated `.anvil-engine` shim & staged DLLs are already up-to-date
         let fm = FileManager.default
         let meta = loadMetadata()
+        let supportsSteamCEFIsolation = (backend == .mullion || backend == .d3dmetal || backend == .dxmt)
+        let steamCEFDir = supportsSteamCEFIsolation ? findSteamCEFDirectory(in: bottle) : nil
+        let steamCEFIsolationActive = (supportsSteamCEFIsolation && steamCEFDir != nil && hasDXVKFullDXGI)
+        let cefTag = steamCEFIsolationActive ? "cef-dxvk-full" : "std"
         let versionStamp: String = {
             switch backend {
-            case .d3dmetal: return "d3dm:\(meta.d3dmetalVersion ?? "local")"
-            case .dxmt: return "dxmt:\(meta.dxmtVersion ?? "local")"
+            case .d3dmetal: return "d3dm:\(meta.d3dmetalVersion ?? "local"):\(cefTag)"
+            case .mullion: return "mullion:\(meta.mullionVersion ?? "local"):\(cefTag)"
+            case .dxmt: return "dxmt:\(meta.dxmtVersion ?? "local"):\(cefTag)"
             case .dxvk: return "dxvk:\(meta.dxvkVersion ?? "local")"
             default: return "builtin"
             }
@@ -490,6 +588,16 @@ final class GraphicsLayerManager {
         var env: [String: String] = [:]
         var deployedSys32: [String] = []
         var deployedWow64: [String] = []
+        var deployedSteamCEFFiles: [String] = []
+
+        let isCEFStoreLauncher: Bool = {
+            guard let exePath = executablePath else { return false }
+            let lower = URL(fileURLWithPath: exePath).lastPathComponent.lowercased()
+            return [
+                "steam.exe", "epicgameslauncher.exe", "eadesktop.exe",
+                "ubisoftconnect.exe", "battle.net.exe", "battle.net launcher.exe", "galaxyclient.exe"
+            ].contains(lower)
+        }()
 
         switch backend {
         case .d3dmetal where isD3DMetalInstalled:
@@ -498,13 +606,18 @@ final class GraphicsLayerManager {
                 deployedSys32 = copyDLLs(from: d3dmWin64, to: bottle.system32URL)
             }
 
+            if let cefDir = steamCEFDir {
+                deployedSteamCEFFiles = stageSteamCEFDXVK(into: cefDir, bottle: bottle, env: &env)
+            }
+
             let extDir = isolatedRoot.appendingPathComponent("lib/external").path
             let isoLib = isolatedRoot.appendingPathComponent("lib").path
             let engineParent = engine.wineRootURL.deletingLastPathComponent().path
             env["DYLD_FALLBACK_LIBRARY_PATH"] = "\(extDir):\(isoLib):\(engineParent):\(AnvilPaths.sharedFrameworksDir.path):/usr/lib"
 
-            // Force native staged D3DMetal DLLs so Wine never silently falls back to WineD3D
-            var overrides = "d3d11,d3d12,d3d12core,dxgi=n,b"
+            // When Steam CEF isolation is active, d3d11/d3d12/d3d12core/dxgi overrides live in Wine's
+            // HKCU\Software\Wine\DllOverrides so AppDefaults\steamwebhelper.exe\DllOverrides isolates Steam's UI on DXVK.
+            var overrides = steamCEFIsolationActive ? "" : "d3d11,d3d12,d3d12core,dxgi=n,b"
 
             // Verified D3DMetal 4.0 env vars
             if bottle.enableMetal4 {
@@ -520,19 +633,12 @@ final class GraphicsLayerManager {
                 env["D3DM_SHOW_HUD_STATS"] = "1"
             }
 
-            // Real DLSS -> MetalFX Upscaling & Frame Generation bridge
-            // Skip D3DM_ENABLE_METALFX on Chromium/CEF store launchers (e.g. steam.exe): on D3DMetal 4.0b3,
-            // D3DM_ENABLE_METALFX=1 crashes steamwebhelper's GPU process 3-6x and shuts Steam down after updating.
-            let isCEFStoreLauncher: Bool = {
-                guard let exePath = executablePath else { return false }
-                let lower = URL(fileURLWithPath: exePath).lastPathComponent.lowercased()
-                return [
-                    "steam.exe", "epicgameslauncher.exe", "eadesktop.exe",
-                    "ubisoftconnect.exe", "battle.net.exe", "battle.net launcher.exe", "galaxyclient.exe"
-                ].contains(lower)
-            }()
-
-            if bottle.metalFX && !isCEFStoreLauncher {
+            // Real DLSS -> MetalFX Upscaling & Frame Generation bridge.
+            // Skip D3DM_ENABLE_METALFX on un-isolated CEF store launchers to prevent Chromium GPU process crashes;
+            // when Steam CEF is isolated on DXVK, steamwebhelper never loads D3DMetal so games launched by Steam can inherit it safely.
+            let isSteamExe = executablePath.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() == "steam.exe" } ?? false
+            let skipMetalFXForLauncher = isCEFStoreLauncher && !(isSteamExe && steamCEFIsolationActive)
+            if bottle.metalFX && !skipMetalFXForLauncher {
                 env["D3DM_ENABLE_METALFX"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
                 env["D3DM_NVNGX_PATH"] = isolatedRoot.appendingPathComponent("lib/wine/x86_64-windows").path
@@ -549,12 +655,59 @@ final class GraphicsLayerManager {
                         }
                     }
                 }
-                overrides += ";nvapi64,nvngx,_nvngx=n,b"
+                overrides = overrides.isEmpty ? "nvapi64,nvngx,_nvngx=n,b" : "\(overrides);nvapi64,nvngx,_nvngx=n,b"
                 log(.info, "DLSS → MetalFX Upscaling & Frame Generation active (D3DM_ENABLE_METALFX=1, NVAPI + NGX staged)")
-            } else if bottle.metalFX && isCEFStoreLauncher {
+            } else if bottle.metalFX && skipMetalFXForLauncher {
                 log(.info, "Skipping D3DM_ENABLE_METALFX on store launcher UI to prevent CEF GPU process crashes.")
             }
+            if !overrides.isEmpty {
+                env["WINEDLLOVERRIDES"] = overrides
+            }
+            if steamCEFIsolationActive {
+                log(.info, "Steam CEF UI isolated on DXVK + builtin DXGI while games run on Apple D3DMetal (DX11/12 → Metal).")
+            }
+
+        case .mullion where isMullionInstalled:
+            if !reuseStagedDLLs {
+                deployedSys32 = copyDLLs(from: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows"), to: bottle.system32URL)
+                deployedWow64 = copyDLLs(from: AnvilPaths.mullionDir.appendingPathComponent("i386-windows"), to: bottle.syswow64URL)
+            }
+
+            // Stage DXVK 64-bit d3d11/d3d10core next to steamwebhelper.exe so Steam's Chromium CEF UI
+            // renders cleanly via DXVK + Wine builtin dxgi while every game runs on Mullion (DX10/11/12 -> Metal).
+            if let cefDir = steamCEFDir {
+                deployedSteamCEFFiles = stageSteamCEFDXVK(into: cefDir, bottle: bottle, env: &env)
+            }
+
+            // When Steam CEF isolation is active, d3d11/d3d10core/dxgi/d3d12/d3d12core overrides live in Wine's
+            // HKCU\Software\Wine\DllOverrides so AppDefaults\steamwebhelper.exe\DllOverrides can override them per-process.
+            var overrides = steamCEFIsolationActive
+                ? "winemetal=n,b"
+                : "d3d12,d3d12core,d3d11,d3d10core,dxgi,winemetal=n,b"
+
+            // Verified Mullion D3D12 env vars
+            env["MULLION_D3D12_METAL4"] = bottle.enableMetal4 ? "1" : "0"
+            env["MULLION_D3D12_RAYTRACING"] = bottle.enableDXR ? "1" : "0"
+
+            let isSteamExe = executablePath.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() == "steam.exe" } ?? false
+            let skipMetalFXForLauncher = isCEFStoreLauncher && !(isSteamExe && steamCEFIsolationActive)
+            if bottle.metalFX && !skipMetalFXForLauncher {
+                env["MULLION_ENABLE_NVEXT"] = "1"
+                env["WINE_ENABLE_NVAPI"] = "1"
+                overrides += ";nvapi64,nvngx=n,b"
+                log(.info, "Mullion DLSS → MetalFX active (MULLION_ENABLE_NVEXT=1, NVAPI + NGX staged)")
+            }
             env["WINEDLLOVERRIDES"] = overrides
+
+            if bottle.maxFPS > 0 {
+                env["MULLION_CONFIG"] = "d3d11.preferredMaxFrameRate=\(bottle.maxFPS);d3d12.preferredMaxFrameRate=\(bottle.maxFPS)"
+            }
+            if steamCEFIsolationActive {
+                log(.info, "Steam CEF UI isolated on DXVK + builtin DXGI while games run on Mullion (DX10/11/12 → Metal).")
+            }
+            if !isD3DMetalInstalled {
+                log(.info, "Running on Mullion (free open-source DX10/11/12). Tip: upgrade to Apple D3DMetal in Engines & Layers for best AAA DX12 performance.")
+            }
 
         case .dxmt where isDXMTInstalled:
             if !reuseStagedDLLs {
@@ -562,8 +715,14 @@ final class GraphicsLayerManager {
                 deployedWow64 = copyDLLs(from: AnvilPaths.dxmtDir.appendingPathComponent("i386-windows"), to: bottle.syswow64URL)
             }
 
+            if let cefDir = steamCEFDir {
+                deployedSteamCEFFiles = stageSteamCEFDXVK(into: cefDir, bottle: bottle, env: &env)
+            }
+
             // CRITICAL: Force Wine to load DXMT's native Metal DLLs instead of falling back to stock WineD3D!
-            var overrides = "d3d11,d3d10core,dxgi,winemetal=n,b"
+            var overrides = steamCEFIsolationActive
+                ? "winemetal=n,b"
+                : "d3d11,d3d10core,dxgi,winemetal=n,b"
 
             // Persistent per-bottle DXMT Metal shader cache (eliminates "Failed to set Metal cache path")
             try? fm.createDirectory(at: bottle.dxmtCacheURL, withIntermediateDirectories: true)
@@ -632,7 +791,9 @@ final class GraphicsLayerManager {
                 metalFXEnabled: bottle.metalFX,
                 deployedSystem32Files: deployedSys32,
                 deployedSyswow64Files: deployedWow64,
-                deployedSystem32Sizes: sizes
+                deployedSystem32Sizes: sizes,
+                deployedSteamCEFDir: deployedSteamCEFFiles.isEmpty ? nil : steamCEFDir?.path,
+                deployedSteamCEFFiles: deployedSteamCEFFiles.isEmpty ? nil : deployedSteamCEFFiles
             )
             if let data = try? JSONEncoder().encode(manifest) {
                 try? data.write(to: bottle.deployedLayerManifestURL, options: .atomic)
@@ -644,7 +805,8 @@ final class GraphicsLayerManager {
             wineRootURL: isolatedRoot,
             wineBinaryPath: wineBinaryPath,
             wineserverPath: wineserverPath,
-            environment: env
+            environment: env,
+            steamCEFIsolationActive: steamCEFIsolationActive
         )
     }
 
@@ -770,6 +932,11 @@ final class GraphicsLayerManager {
             symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
             symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-unix"), into: isoWine.appendingPathComponent("x86_64-unix"))
 
+        case .mullion where isMullionInstalled:
+            symlinkOverlayFiles(from: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
+            symlinkOverlayFiles(from: AnvilPaths.mullionDir.appendingPathComponent("i386-windows"), into: isoWine.appendingPathComponent("i386-windows"))
+            symlinkOverlayFiles(from: AnvilPaths.mullionDir.appendingPathComponent("x86_64-unix"), into: isoWine.appendingPathComponent("x86_64-unix"))
+
         case .dxmt where isDXMTInstalled:
             symlinkOverlayFiles(from: AnvilPaths.dxmtDir.appendingPathComponent("x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
             symlinkOverlayFiles(from: AnvilPaths.dxmtDir.appendingPathComponent("i386-windows"), into: isoWine.appendingPathComponent("i386-windows"))
@@ -791,16 +958,64 @@ final class GraphicsLayerManager {
         return isoRoot
     }
 
-    private func symlinkOverlayFiles(from sourceDir: URL, into destDir: URL) {
+    private func symlinkOverlayFiles(from sourceDir: URL, into destDir: URL, excluding: Set<String> = []) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceDir.path) else { return }
         try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
         let items = (try? fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)) ?? []
         for item in items {
+            if excluding.contains(item.lastPathComponent.lowercased()) { continue }
             let dst = destDir.appendingPathComponent(item.lastPathComponent)
             try? fm.removeItem(at: dst)
             try? fm.createSymbolicLink(at: dst, withDestinationURL: item)
         }
+    }
+
+    private func stageSteamCEFDXVK(into cefDir: URL, bottle: Bottle, env: inout [String: String]) -> [String] {
+        guard hasDXVKFullDXGI else { return [] }
+        let fm = FileManager.default
+        let dxvk64 = fm.fileExists(atPath: AnvilPaths.dxvkDir.appendingPathComponent("x64").path)
+            ? AnvilPaths.dxvkDir.appendingPathComponent("x64")
+            : AnvilPaths.dxvkDir.appendingPathComponent("x86_64-windows")
+        var staged: [String] = []
+        for dll in ["d3d11.dll", "d3d10core.dll", "dxgi.dll"] {
+            let src = dxvk64.appendingPathComponent(dll)
+            let dst = cefDir.appendingPathComponent(dll)
+            if fm.fileExists(atPath: src.path) {
+                let needsCopy: Bool = {
+                    guard let srcSz = (try? fm.attributesOfItem(atPath: src.path)[.size] as? UInt64),
+                          let dstSz = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? UInt64) else { return true }
+                    return srcSz != dstSz
+                }()
+                if needsCopy {
+                    try? fm.removeItem(at: dst)
+                    _ = try? fm.copyItem(at: src, to: dst)
+                }
+                if fm.fileExists(atPath: dst.path) {
+                    staged.append(dll)
+                }
+            }
+        }
+        let dxvkCacheURL = bottle.url.appendingPathComponent(".dxvk-cache", isDirectory: true)
+        try? fm.createDirectory(at: dxvkCacheURL, withIntermediateDirectories: true)
+        env["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
+        env["DXVK_STATE_CACHE_PATH"] = dxvkCacheURL.path
+        env["DXVK_LOG_LEVEL"] = "none"
+        return staged
+    }
+
+    func findSteamCEFDirectory(in bottle: Bottle) -> URL? {
+        let fm = FileManager.default
+        let candidates = [
+            bottle.driveCURL.appendingPathComponent("Program Files (x86)/Steam/bin/cef/cef.win64", isDirectory: true),
+            bottle.driveCURL.appendingPathComponent("Program Files/Steam/bin/cef/cef.win64", isDirectory: true)
+        ]
+        for dir in candidates {
+            if fm.fileExists(atPath: dir.appendingPathComponent("steamwebhelper.exe").path) {
+                return dir
+            }
+        }
+        return nil
     }
 
     // MARK: - Helpers
@@ -849,6 +1064,18 @@ final class GraphicsLayerManager {
             try proc.run()
             proc.waitUntilExit()
         } catch {}
+
+        // Also terminate any orphaned steamwebhelper/steam processes when switching backends on a Steam bottle
+        // so stale Chromium IPC shared-memory mappings cannot block the next Steam launch.
+        if findSteamCEFDirectory(in: bottle) != nil {
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-9", "-if", "steamwebhelper\\.exe|steam\\.exe"]
+            pkill.standardOutput = FileHandle.nullDevice
+            pkill.standardError = FileHandle.nullDevice
+            try? pkill.run()
+            pkill.waitUntilExit()
+        }
     }
 
     private func cleanDeployedDLLs(_ manifest: DeployedLayerManifest, in bottle: Bottle, engine: InstalledEngine) {
@@ -867,6 +1094,14 @@ final class GraphicsLayerManager {
                 if fm.fileExists(atPath: builtin.path) {
                     try? fm.copyItem(at: builtin, to: target)
                 }
+            }
+        }
+
+        if let cefDirPath = manifest.deployedSteamCEFDir,
+           let cefFiles = manifest.deployedSteamCEFFiles {
+            let cefDir = URL(fileURLWithPath: cefDirPath)
+            for filename in cefFiles {
+                try? fm.removeItem(at: cefDir.appendingPathComponent(filename))
             }
         }
     }

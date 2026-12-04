@@ -378,6 +378,7 @@ extension GraphicsBackend {
         switch self {
         case .auto: return "Best available"
         case .d3dmetal: return "DX11 & DX12"
+        case .mullion: return "DX10–12 (Open)"
         case .dxmt: return "DX10 & DX11"
         case .dxvk: return "DX9 – DX11"
         case .wined3d: return "Legacy / OpenGL"

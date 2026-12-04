@@ -25,6 +25,8 @@ struct MainView: View {
                     }
                     if let appUpdate = appState.appUpdate, !appState.isDismissedAppUpdateBanner {
                         appUpdateBanner(appUpdate)
+                    } else if appState.installableComponentUpdateCount > 0 && !appState.isDismissedComponentUpdateBanner {
+                        componentUpdateBanner
                     }
                     ActiveTasksBanner(tasks: appState.activeTasks)
                     detailContent
@@ -156,6 +158,10 @@ struct MainView: View {
             CrossOverMigrationSheet()
                 .environmentObject(appState)
         }
+        .sheet(isPresented: $appState.showD3DMetalUpgradeGuide) {
+            D3DMetalUpgradeGuideSheet(targetBottleID: appState.d3dmetalGuideTargetBottleID)
+                .environmentObject(appState)
+        }
         .alert(
             "Anvil",
             isPresented: Binding(
@@ -255,6 +261,58 @@ struct MainView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
         .background(AnvilTheme.ember.opacity(0.09))
+        .overlay(Divider(), alignment: .bottom)
+    }
+
+    private var componentUpdateBanner: some View {
+        let installable = appState.availableUpdates.filter(\.isInstallable)
+        let summary = installable.prefix(3).map { "\($0.name.components(separatedBy: " (").first ?? $0.name) (\($0.latestVersion))" }.joined(separator: ", ")
+        let extra = installable.count > 3 ? " +\(installable.count - 3) more" : ""
+
+        return HStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(AnvilTheme.ember)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(installable.count) Layer & Engine Update\(installable.count == 1 ? "" : "s") Available")
+                    .font(.callout.weight(.semibold))
+                Text(appState.isInstallingUpdates ? "Installing updates…" : "\(summary)\(extra)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+
+            if appState.isInstallingUpdates {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button("Details") {
+                    appState.showUpdateSheet = true
+                }
+                .controlSize(.small)
+
+                Button("Update Now") {
+                    appState.installAllAvailableUpdates()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AnvilTheme.ember)
+                .controlSize(.small)
+
+                Button {
+                    appState.isDismissedComponentUpdateBanner = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(AnvilTheme.ember.opacity(0.08))
         .overlay(Divider(), alignment: .bottom)
     }
 

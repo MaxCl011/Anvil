@@ -133,7 +133,7 @@ enum GameProfileDatabase {
         GameCompatProfile(
             id: "black-myth-wukong",
             title: "Black Myth: Wukong",
-            exePatterns: ["b1-win64-shipping.exe"],
+            exePatterns: ["b1-win64-shipping.exe", "b1_benchmark.exe", "b1.exe"],
             recommendedBackend: .d3dmetal,
             recommendedSync: .msync,
             recommendMetalFX: true,
@@ -204,7 +204,7 @@ enum GameProfileDatabase {
             id: "steam-client",
             title: "Steam Client",
             exePatterns: ["steam.exe"],
-            recommendedBackend: .dxvk,
+            recommendedBackend: .d3dmetal,
             recommendedSync: .msync,
             recommendMetalFX: false,
             recommendMetal4: false,
@@ -212,7 +212,7 @@ enum GameProfileDatabase {
             defaultArgs: "-no-cef-sandbox",
             extraEnv: [:],
             recommendedVerbs: [],
-            notes: "Runs on DXVK with hardware-accelerated CEF GPU compositing so Steam's login and library windows render cleanly without black screens."
+            notes: "Isolates Steam's Chromium CEF UI on DXVK while games launched from Steam run natively on D3DMetal or Mullion (full DX11/DX12 → Metal)."
         ),
         GameCompatProfile(
             id: "epic-games-launcher",

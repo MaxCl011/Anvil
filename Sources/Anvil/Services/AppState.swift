@@ -68,6 +68,8 @@ final class AppState: ObservableObject {
     @Published var showSetupWizard = false
     @Published var showUpdateSheet = false
     @Published var showCrossOverMigrationSheet = false
+    @Published var showD3DMetalUpgradeGuide = false
+    @Published var d3dmetalGuideTargetBottleID: UUID? = nil
     @Published var crossOverCandidates: [CrossOverBottleCandidate] = []
     @Published var isMigratingCrossOver = false
     @Published var availableUpdates: [ComponentUpdateItem] = []
@@ -75,6 +77,7 @@ final class AppState: ObservableObject {
     @Published var isInstallingUpdates = false
     @Published var appUpdate: AppReleaseUpdate? = nil
     @Published var isDismissedAppUpdateBanner = false
+    @Published var isDismissedComponentUpdateBanner = false
     @Published var isUpdatingApp = false
     @Published var appUpdateProgress: Double? = nil
     @Published var appUpdateStatus: String = ""
@@ -127,16 +130,26 @@ final class AppState: ObservableObject {
             prewarmBottle(selected)
         }
 
-        // Silently check GitHub Releases for a newer Anvil app version on startup
-        checkForAppUpdateOnStartup()
-
-        // First-launch auto-bootstrap: if core Wine / DXMT / DXVK / Winetricks are missing, auto-install them!
+        // First-launch auto-bootstrap: if core Wine / DXMT / DXVK are missing, show Setup Wizard and auto-install everything including Mullion!
         let needsCoreSetup = engines.isEmpty
             || !GraphicsLayerManager.shared.isDXMTInstalled
             || !GraphicsLayerManager.shared.isDXVKInstalled
         if needsCoreSetup {
             showSetupWizard = true
             runFirstLaunchAutoSetup()
+            // Still check for a newer Anvil app release on startup
+            checkForUpdatesOnStartup(includeComponents: false)
+        } else {
+            // Existing users upgrading to 1.0.6+: auto-download Mullion silently so DX12 works out of the box,
+            // and upgrade DXVK if native x64/dxgi.dll (needed for Steam CEF isolation under Metal backends) is missing.
+            if !GraphicsLayerManager.shared.isMullionInstalled {
+                installMullion()
+            }
+            if !GraphicsLayerManager.shared.hasDXVKFullDXGI {
+                installDXVK()
+            }
+            // Check for Anvil app, Mullion, DXMT, DXVK, Wine engine, and Winetricks updates on every startup
+            checkForUpdatesOnStartup(includeComponents: true)
         }
     }
 
@@ -519,6 +532,42 @@ final class AppState: ObservableObject {
 
     // MARK: - Graphics Layers
 
+    func openD3DMetalUpgradeGuide(for bottleID: UUID? = nil) {
+        d3dmetalGuideTargetBottleID = bottleID
+        refreshDetectedGPTKDMG()
+        showD3DMetalUpgradeGuide = true
+    }
+
+    func installMullion() {
+        guard !isBusy("mullion") else { return }
+        inFlight.insert("mullion")
+        let taskID = beginTask(title: "Installing Mullion", detail: "Checking dttdrv/mullion…")
+        updateSetupStep(id: "mullion", detail: "Downloading Mullion…", status: .running(nil))
+        Task {
+            defer { inFlight.remove("mullion") }
+            do {
+                let ver = try await GraphicsLayerManager.shared.installMullion(
+                    log: { level, msg in
+                        Task { @MainActor in self.appendLog(source: "Mullion", level: level, message: msg) }
+                    },
+                    progress: { detail, frac in
+                        Task { @MainActor in
+                            self.updateTask(id: taskID, detail: detail, progress: frac)
+                            self.updateSetupStep(id: "mullion", detail: detail, status: .running(frac))
+                        }
+                    }
+                )
+                layers = GraphicsLayerManager.shared.loadMetadata()
+                updateSetupStep(id: "mullion", detail: "Mullion \(ver) ready", status: .done)
+            } catch {
+                appendLog(source: "Mullion", level: .stderr, message: error.localizedDescription)
+                updateSetupStep(id: "mullion", detail: error.localizedDescription, status: .failed)
+                alertError = error.localizedDescription
+            }
+            endTask(id: taskID)
+        }
+    }
+
     func installDXMT() {
         guard !isBusy("dxmt") else { return }
         inFlight.insert("dxmt")
@@ -639,17 +688,42 @@ final class AppState: ObservableObject {
 
     // MARK: - Check for Updates & Install Updates
 
-    var pendingUpdateCount: Int {
-        availableUpdates.filter(\.isInstallable).count + (appUpdate != nil ? 1 : 0)
+    var installableComponentUpdateCount: Int {
+        availableUpdates.filter(\.isInstallable).count
     }
 
-    func checkForAppUpdateOnStartup() {
+    var pendingUpdateCount: Int {
+        installableComponentUpdateCount + (appUpdate != nil ? 1 : 0)
+    }
+
+    /// Runs on every startup to check for newer Anvil releases and (when core setup is complete) newer Mullion, DXMT, DXVK, Wine, and Winetricks versions.
+    func checkForUpdatesOnStartup(includeComponents: Bool = true) {
         Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if let found = await AppSelfUpdater.shared.checkForAppUpdate() {
-                appUpdate = found
+
+            let foundApp = await AppSelfUpdater.shared.checkForAppUpdate()
+            if let foundApp {
+                appUpdate = foundApp
                 isDismissedAppUpdateBanner = false
-                appendLog(source: "Updates", level: .info, message: "Anvil \(found.version) is available on GitHub Releases.")
+                appendLog(source: "Updates", level: .info, message: "Anvil \(foundApp.version) is available on GitHub Releases.")
+            }
+
+            guard includeComponents, !isRunningAutoSetup, !isCheckingUpdates else { return }
+            isCheckingUpdates = true
+            defer { isCheckingUpdates = false }
+            refreshDetectedGPTKDMG()
+            let currentEngines = engines
+            let currentLayers = layers
+            let items = await UpdateManager.shared.checkAllUpdates(engines: currentEngines, layers: currentLayers)
+            availableUpdates = items
+
+            let installable = items.filter(\.isInstallable)
+            if !installable.isEmpty {
+                isDismissedComponentUpdateBanner = false
+                let names = installable.map { "\($0.name) (\($0.latestVersion))" }.joined(separator: ", ")
+                appendLog(source: "Updates", level: .info, message: "Startup check found \(installable.count) component update(s): \(names)")
+            } else {
+                appendLog(source: "Updates", level: .info, message: "Startup update check complete — Mullion, layers, and engines are up to date.")
             }
         }
     }
@@ -698,7 +772,7 @@ final class AppState: ObservableObject {
         guard !isCheckingUpdates else { return }
         isCheckingUpdates = true
         refreshDetectedGPTKDMG()
-        appendLog(source: "Updates", level: .info, message: "Checking for Anvil app, Wine, DXMT, DXVK, Winetricks, and GPTK updates…")
+        appendLog(source: "Updates", level: .info, message: "Checking for Anvil app, Wine, Mullion, DXMT, DXVK, Winetricks, and GPTK updates…")
 
         let currentEngines = engines
         let currentLayers = layers
@@ -790,6 +864,13 @@ final class AppState: ObservableObject {
                 settings.defaultEngineID = newEngine.id
                 saveSettings()
 
+            case .mullion:
+                _ = try await GraphicsLayerManager.shared.installMullion(
+                    log: { level, msg in Task { @MainActor in self.appendLog(source: "Updates", level: level, message: msg) } },
+                    progress: { _, frac in Task { @MainActor in self.setUpdateState(id: id, state: .updating(frac)) } }
+                )
+                layers = GraphicsLayerManager.shared.loadMetadata()
+
             case .dxmt:
                 _ = try await GraphicsLayerManager.shared.installDXMT(
                     log: { level, msg in Task { @MainActor in self.appendLog(source: "Updates", level: level, message: msg) } },
@@ -835,10 +916,12 @@ final class AppState: ObservableObject {
 
     func buildInitialSetupChecklist() {
         let hasEngine = !engines.isEmpty
+        let hasMullion = GraphicsLayerManager.shared.isMullionInstalled
         let hasDXMT = GraphicsLayerManager.shared.isDXMTInstalled
         let hasDXVK = GraphicsLayerManager.shared.isDXVKInstalled
         let hasWinetricks = WinetricksManager.shared.isInstalled
         let hasD3DM = GraphicsLayerManager.shared.isD3DMetalInstalled
+        let recommendedEngineName = EngineCatalogItem.catalog.first?.name ?? "Sikarugir Wine 10.0"
 
         setupSteps = [
             SetupStepState(
@@ -849,9 +932,15 @@ final class AppState: ObservableObject {
             ),
             SetupStepState(
                 id: "engine",
-                title: "WineCX 26.3 (CrossOver 26.3 + GPTK)",
+                title: recommendedEngineName,
                 detail: hasEngine ? "\(defaultEngine?.name ?? "Installed") ready" : "Pending automatic download",
                 status: hasEngine ? .done : .pending
+            ),
+            SetupStepState(
+                id: "mullion",
+                title: "Mullion (Free DirectX 10, 11 & 12 → Metal)",
+                detail: hasMullion ? "\(layers.mullionVersion ?? "Installed") ready" : "Pending automatic download",
+                status: hasMullion ? .done : .pending
             ),
             SetupStepState(
                 id: "dxmt",
@@ -873,10 +962,10 @@ final class AppState: ObservableObject {
             ),
             SetupStepState(
                 id: "d3dmetal",
-                title: "Apple D3DMetal (DirectX 12 & DLSS Frame Gen)",
+                title: "Apple D3DMetal (Optional AAA DX12 Upgrade)",
                 detail: hasD3DM
                     ? "\(layers.d3dmetalVersion ?? "Installed") ready"
-                    : (detectedGPTKDMG != nil ? "Found \(detectedGPTKDMG!.lastPathComponent) — will auto-import" : "Click Download from Apple below for auto-import"),
+                    : (detectedGPTKDMG != nil ? "Found \(detectedGPTKDMG!.lastPathComponent) — will auto-import" : "Optional performance upgrade over Mullion — see step-by-step guide"),
                 status: hasD3DM ? .done : (detectedGPTKDMG != nil ? .pending : .needsAction)
             )
         ]
@@ -927,7 +1016,23 @@ final class AppState: ObservableObject {
                 }
             }
 
-            // 3. DXMT
+            // 3. Mullion (Free open-source DX10/11/12 -> Metal)
+            if !GraphicsLayerManager.shared.isMullionInstalled {
+                updateSetupStep(id: "mullion", detail: "Downloading Mullion…", status: .running(nil))
+                do {
+                    let ver = try await GraphicsLayerManager.shared.installMullion(
+                        log: { level, msg in Task { @MainActor in self.appendLog(source: "Setup", level: level, message: msg) } },
+                        progress: { detail, frac in Task { @MainActor in self.updateSetupStep(id: "mullion", detail: detail, status: .running(frac)) } }
+                    )
+                    layers = GraphicsLayerManager.shared.loadMetadata()
+                    updateSetupStep(id: "mullion", detail: "Mullion \(ver) ready", status: .done)
+                } catch {
+                    appendLog(source: "Setup", level: .stderr, message: error.localizedDescription)
+                    updateSetupStep(id: "mullion", detail: error.localizedDescription, status: .failed)
+                }
+            }
+
+            // 4. DXMT
             if !GraphicsLayerManager.shared.isDXMTInstalled {
                 updateSetupStep(id: "dxmt", detail: "Downloading DXMT…", status: .running(nil))
                 do {

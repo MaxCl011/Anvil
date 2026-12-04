@@ -56,7 +56,7 @@ struct CreateBottleSheet: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                         ForEach(GraphicsBackend.allCases) { backend in
                             let selected = graphicsBackend == backend
                             let available = GraphicsLayerManager.shared.isBackendAvailable(backend)

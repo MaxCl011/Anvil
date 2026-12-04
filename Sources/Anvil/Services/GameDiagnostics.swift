@@ -57,6 +57,13 @@ enum GameDiagnostics {
                     passed: ngxOK,
                     detail: ngxOK ? "nvngx-on-metalfx.dll + D3DM_ENABLE_METALFX=1 ready" : "Imported GPTK DMG does not contain nvngx-on-metalfx.dll (requires GPTK 2/3/4)"
                 ))
+            } else if resolved == .mullion {
+                let ngxOK = fm.fileExists(atPath: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows/nvngx.dll").path)
+                checks.append(DiagnosticCheck(
+                    title: "Mullion DLSS → MetalFX Upscaling",
+                    passed: ngxOK,
+                    detail: ngxOK ? "MULLION_ENABLE_NVEXT=1 + nvngx.dll ready (upgrade to Apple D3DMetal for full Frame Gen)" : "Mullion nvngx.dll missing — reinstall Mullion"
+                ))
             } else if resolved == .dxmt {
                 checks.append(DiagnosticCheck(
                     title: "DXMT MetalFX Spatial Upscaling",

@@ -27,6 +27,7 @@ struct SetupWizardSheet: View {
     @State private var currentPage: SetupPage = .welcome
     @State private var isDropTargeted = false
     @State private var showCrossOverMigration = false
+    @State private var showD3DMetalUpgradeGuide = false
 
     private var coreSteps: [SetupStepState] {
         appState.setupSteps.filter { $0.id != "d3dmetal" }
@@ -34,6 +35,7 @@ struct SetupWizardSheet: View {
 
     private var allCoreReady: Bool {
         !appState.engines.isEmpty
+            && GraphicsLayerManager.shared.isMullionInstalled
             && GraphicsLayerManager.shared.isDXMTInstalled
             && GraphicsLayerManager.shared.isDXVKInstalled
     }
@@ -81,9 +83,13 @@ struct SetupWizardSheet: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
         }
-        .frame(width: 580, height: 500)
+        .frame(width: 590, height: 540)
         .sheet(isPresented: $showCrossOverMigration) {
             CrossOverMigrationSheet()
+                .environmentObject(appState)
+        }
+        .sheet(isPresented: $showD3DMetalUpgradeGuide) {
+            D3DMetalUpgradeGuideSheet(targetBottleID: nil)
                 .environmentObject(appState)
         }
         .onAppear {
@@ -180,14 +186,14 @@ struct SetupWizardSheet: View {
             VStack(spacing: 0) {
                 welcomeRow(
                     icon: "cpu",
-                    title: "Core Engine & DirectX 9–11",
-                    detail: "Installs Sikarugir Wine 10.0, DXMT, DXVK, and Winetricks automatically."
+                    title: "Core Engine & Free DirectX 9–12",
+                    detail: "Installs Sikarugir Wine 10.0, Mullion (DX10–12), DXMT, DXVK, and Winetricks automatically."
                 )
                 Divider().padding(.leading, 46)
                 welcomeRow(
-                    icon: "square.stack.3d.up.fill",
-                    title: "DirectX 12 & DLSS (Optional)",
-                    detail: "Add Apple's D3DMetal layer for modern DirectX 12 titles and frame generation."
+                    icon: "bolt.shield.fill",
+                    title: "Apple D3DMetal Performance Upgrade (Optional)",
+                    detail: "Upgrade from Mullion to Apple's D3DMetal anytime for peak AAA DX12 FPS and full DLSS Frame Gen."
                 )
                 Divider().padding(.leading, 46)
                 welcomeRow(
@@ -315,13 +321,14 @@ struct SetupWizardSheet: View {
     // MARK: - Page 3: DirectX 12 & DLSS (Apple D3DMetal)
 
     private var d3dmetalPage: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("DirectX 12 & DLSS (Apple D3DMetal)")
+                Text("Optional Upgrade: Apple D3DMetal")
                     .font(.title3.weight(.semibold))
-                Text("Apple's Game Porting Toolkit adds DirectX 12 support and DLSS → MetalFX frame generation. Required only for DX12 titles.")
+                Text("Mullion is already being installed automatically for free DirectX 10–12 support. Upgrading to Apple's D3DMetal gives higher AAA DX12 performance, fewer glitches, and full DLSS Frame Generation.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if GraphicsLayerManager.shared.isD3DMetalInstalled {
@@ -395,6 +402,10 @@ struct SetupWizardSheet: View {
                                 appState.importD3DMetalDMG()
                             }
                             .disabled(appState.isBusy("d3dmetal"))
+
+                            Button("Step-by-Step Guide") {
+                                showD3DMetalUpgradeGuide = true
+                            }
                         }
                     }
                 }
@@ -440,6 +451,12 @@ struct SetupWizardSheet: View {
                 )
                 Divider().padding(.leading, 14)
                 summaryRow(
+                    title: "DirectX 10–12 (Mullion · Built-In)",
+                    value: GraphicsLayerManager.shared.isMullionInstalled ? (appState.layers.mullionVersion ?? "Installed") : "Pending",
+                    ok: GraphicsLayerManager.shared.isMullionInstalled
+                )
+                Divider().padding(.leading, 14)
+                summaryRow(
                     title: "DirectX 10 & 11 (DXMT)",
                     value: GraphicsLayerManager.shared.isDXMTInstalled ? (appState.layers.dxmtVersion ?? "Installed") : "Pending",
                     ok: GraphicsLayerManager.shared.isDXMTInstalled
@@ -452,8 +469,8 @@ struct SetupWizardSheet: View {
                 )
                 Divider().padding(.leading, 14)
                 summaryRow(
-                    title: "DirectX 12 & DLSS (D3DMetal)",
-                    value: GraphicsLayerManager.shared.isD3DMetalInstalled ? (appState.layers.d3dmetalVersion ?? "Installed") : "Skipped (add anytime)",
+                    title: "Apple D3DMetal (Optional Upgrade)",
+                    value: GraphicsLayerManager.shared.isD3DMetalInstalled ? (appState.layers.d3dmetalVersion ?? "Installed") : "Using Mullion (upgrade anytime)",
                     ok: GraphicsLayerManager.shared.isD3DMetalInstalled
                 )
             }
@@ -577,7 +594,8 @@ struct SetupWizardSheet: View {
 
     private func conciseTitle(for step: SetupStepState) -> String {
         switch step.id {
-        case "wine": return "Wine Engine"
+        case "wine", "engine": return "Wine Engine"
+        case "mullion": return "Mullion (Free DirectX 10–12)"
         case "dxmt": return "DXMT (DirectX 10 & 11)"
         case "dxvk": return "DXVK (DirectX 9–11)"
         case "winetricks": return "Winetricks Runtimes"

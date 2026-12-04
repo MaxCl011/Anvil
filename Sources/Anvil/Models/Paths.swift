@@ -16,6 +16,7 @@ enum AnvilPaths {
     static let downloadsDir = appSupportRoot.appendingPathComponent("Downloads", isDirectory: true)
     static let iconsDir = appSupportRoot.appendingPathComponent("Icons", isDirectory: true)
 
+    static let mullionDir = layersDir.appendingPathComponent("Mullion", isDirectory: true)
     static let dxmtDir = layersDir.appendingPathComponent("DXMT", isDirectory: true)
     static let dxvkDir = layersDir.appendingPathComponent("DXVK", isDirectory: true)
     static let d3dmetalDir = layersDir.appendingPathComponent("D3DMetal", isDirectory: true)
@@ -36,6 +37,7 @@ enum AnvilPaths {
             toolsDir,
             downloadsDir,
             iconsDir,
+            mullionDir,
             dxmtDir,
             dxvkDir,
             d3dmetalDir

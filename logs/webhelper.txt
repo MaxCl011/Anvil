@@ -1,0 +1,4 @@
+
+
+[2026-12-04 21:53:22] Client version: no bootstrapper found
+[2026-12-04 21:53:22] Startup - webhelper launched pid: 1656 commandline: "C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe" -nocrashdialog -cachedir="C:\users\crossover\AppData\Local\Steam\htmlcache" --no-sandbox

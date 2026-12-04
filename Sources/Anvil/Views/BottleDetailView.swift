@@ -180,6 +180,36 @@ struct BottleDetailView: View {
                     } else {
                         compactMissingLayerButton(for: bottle.graphicsBackend)
                     }
+
+                    if (bottle.graphicsBackend == .mullion || resolved == .mullion) && !GraphicsLayerManager.shared.isD3DMetalInstalled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.shield.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(AnvilTheme.ember)
+                                Text("Upgrade for Better DX12")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text("You're using Mullion (free built-in DX12). Upgrade to Apple D3DMetal for higher AAA FPS, fewer glitches & DLSS Frame Gen.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Button {
+                                appState.openD3DMetalUpgradeGuide(for: bottle.id)
+                            } label: {
+                                Label("How to Upgrade…", systemImage: "book.pages")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AnvilTheme.ember)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(AnvilTheme.ember.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AnvilTheme.ember.opacity(0.26)))
+                        .padding(.top, 2)
+                    }
                 }
 
                 Divider()
@@ -306,6 +336,14 @@ struct BottleDetailView: View {
     @ViewBuilder
     private func compactMissingLayerButton(for backend: GraphicsBackend) -> some View {
         switch backend {
+        case .mullion:
+            Button(appState.isBusy("mullion") ? "Installing Mullion…" : "Install Mullion") {
+                appState.installMullion()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AnvilTheme.ember)
+            .controlSize(.small)
+            .disabled(appState.isBusy("mullion"))
         case .dxmt:
             Button(appState.isBusy("dxmt") ? "Installing DXMT…" : "Install DXMT") {
                 appState.installDXMT()
@@ -618,7 +656,7 @@ struct BottleDetailView: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         ForEach(GraphicsBackend.allCases) { candidate in
                             let selected = bottle.graphicsBackend == candidate
                             let ready = GraphicsLayerManager.shared.isBackendAvailable(candidate)
@@ -668,6 +706,9 @@ struct BottleDetailView: View {
 
                     if !GraphicsLayerManager.shared.isBackendAvailable(bottle.graphicsBackend) {
                         missingLayerInlineBar(for: bottle.graphicsBackend)
+                    } else if (bottle.graphicsBackend == .mullion || (bottle.graphicsBackend == .auto && resolvedAuto == .mullion))
+                                && !GraphicsLayerManager.shared.isD3DMetalInstalled {
+                        mullionUpgradeCalloutBar(for: bottle)
                     }
                 }
 
@@ -898,6 +939,33 @@ struct BottleDetailView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+    }
+
+    private func mullionUpgradeCalloutBar(for bottle: Bottle) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "bolt.shield.fill")
+                .font(.title3)
+                .foregroundStyle(AnvilTheme.ember)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Using Mullion (Free Built-In DX12) — Performance Upgrade Available")
+                    .font(.callout.weight(.semibold))
+                Text("Upgrade to Apple D3DMetal (free with any Apple Account) for higher AAA DirectX 12 FPS, better stability, and full DLSS → MetalFX Frame Generation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            Button("How to Upgrade…") {
+                appState.openD3DMetalUpgradeGuide(for: bottle.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AnvilTheme.ember)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .background(AnvilTheme.ember.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AnvilTheme.ember.opacity(0.28)))
     }
 
     private func missingLayerInlineBar(for backend: GraphicsBackend) -> some View {
