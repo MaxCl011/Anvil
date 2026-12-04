@@ -601,6 +601,16 @@ final class BottleManager {
             }
         }
 
+        let steamBackgroundEnv = buildEnvironment(
+            for: bottle,
+            engine: engine,
+            settings: settings,
+            wineRootOverride: runtime.wineRootURL,
+            wineBinaryOverride: runtime.wineBinaryPath,
+            wineserverOverride: runtime.wineserverPath,
+            extraEnv: runtime.environment
+        )
+
         if bottle.autoLoadLocalDLLs, let localOverrides = detectLocalDLLOverrides(forExecutablePath: path) {
             if let existing = layerEnv["WINEDLLOVERRIDES"], !existing.isEmpty {
                 layerEnv["WINEDLLOVERRIDES"] = "\(existing);\(localOverrides)"
@@ -722,6 +732,23 @@ final class BottleManager {
 
         // Keep wineserver warm for 3 minutes after exit so subsequent game launches are near-instant
         ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 180)
+
+        // Non-Steam OnlineFix releases (OnlineFix64.dll / OnlineFix.ini) require a live Steam client inside
+        // the same bottle (Spacewar IPC). If Steam is installed in this bottle and not running yet, start it
+        // silently in the background on the same Wine runtime so the game doesn't fail with "Steam is not launched".
+        let targetExeLower = URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased()
+        if steamLaunch == nil,
+           targetExeLower != "steam.exe",
+           requiresRunningSteamClient(forExecutablePath: path),
+           let steamExe = GraphicsLayerManager.shared.findSteamExecutable(in: bottle),
+           !GraphicsLayerManager.shared.isSteamClientRunning() {
+            await startSteamInBackgroundForOnlineFix(
+                steamExe: steamExe,
+                runtime: runtime,
+                environment: steamBackgroundEnv,
+                log: log
+            )
+        }
 
         // Inject lightweight Dock squircle helper into Wine GUI processes so opaque square Windows icons
         // (like Megabonk) render as native macOS squircles in the Dock, while transparent icons (like Schedule I) stay untouched.
@@ -1081,6 +1108,84 @@ final class BottleManager {
                 } catch {
                     log(.warning, "Could not update \(iniURL.lastPathComponent): \(error.localizedDescription)")
                 }
+            }
+        }
+    }
+
+    /// Returns true if the executable's directory ships OnlineFix (`OnlineFix64.dll` / `OnlineFix.dll` / `OnlineFix.ini`),
+    /// which hooks into a live Steam client inside the bottle even for non-Steam `.exe` installs.
+    private func requiresRunningSteamClient(forExecutablePath exePath: String) -> Bool {
+        let dir = URL(fileURLWithPath: exePath).deletingLastPathComponent()
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
+        let markers: Set<String> = ["onlinefix64.dll", "onlinefix.dll", "onlinefix.ini"]
+        return items.contains { markers.contains($0.lowercased()) }
+    }
+
+    private func startSteamInBackgroundForOnlineFix(
+        steamExe: URL,
+        runtime: PreparedBottleRuntime,
+        environment: [String: String],
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async {
+        log(.info, "Detected OnlineFix runtime — starting Steam silently in the background and waiting for Steam login…")
+        let steamDir = steamExe.deletingLastPathComponent()
+        let connectionLogURL = steamDir.appendingPathComponent("logs/connection_log.txt")
+        let initialLogSize: UInt64 = (try? FileManager.default.attributesOfItem(atPath: connectionLogURL.path)[.size] as? UInt64) ?? 0
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
+        proc.arguments = ["-x86_64", runtime.wineBinaryPath, steamExe.path, "-no-cef-sandbox", "-silent"]
+        proc.environment = environment
+        proc.currentDirectoryURL = steamDir
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            log(.warning, "Could not auto-start Steam for OnlineFix: \(error.localizedDescription)")
+            return
+        }
+
+        // Wait up to 30s for Steam to complete login so IClientBilling / SteamClient IPC interfaces are ready.
+        // Watching newly appended bytes in Steam/logs/connection_log.txt catches the exact moment login completes.
+        let deadline = Date().addingTimeInterval(30)
+        var webhelperSeenAt: Date? = nil
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+
+            if let fh = try? FileHandle(forReadingFrom: connectionLogURL) {
+                defer { try? fh.close() }
+                let fileSize = (try? fh.seekToEnd()) ?? 0
+                let readOffset = fileSize >= initialLogSize ? initialLogSize : 0
+                try? fh.seek(toOffset: readOffset)
+                if let deltaData = try? fh.readToEnd(),
+                   let deltaText = String(data: deltaData, encoding: .utf8),
+                   deltaText.contains("RecvMsgClientLogOnResponse() : processing complete")
+                    || deltaText.contains("[Logged On,") {
+                    // Allow Steam client interfaces (including IClientBilling) to finish publishing
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    log(.info, "Steam background client logged in — launching game.")
+                    return
+                }
+            }
+
+            if webhelperSeenAt == nil {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+                p.arguments = ["-if", "steamwebhelper\\.exe"]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                if (try? p.run()) != nil {
+                    p.waitUntilExit()
+                    if p.terminationStatus == 0 {
+                        webhelperSeenAt = Date()
+                    }
+                }
+            } else if let seen = webhelperSeenAt, Date().timeIntervalSince(seen) >= 14 {
+                // Offline-mode fallback if connection_log.txt never logs an online CM logon
+                log(.info, "Steam background client ready — launching game.")
+                return
             }
         }
     }

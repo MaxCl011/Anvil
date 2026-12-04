@@ -482,8 +482,33 @@ final class GraphicsLayerManager {
     ) throws -> PreparedBottleRuntime {
         restoreLegacyEngineOverlayIfNeeded(engine: engine)
 
-        let backend = resolveBackend(requestedBackend, forEngine: engine, forExecutablePath: executablePath)
-        if requestedBackend == .auto {
+        var backend = resolveBackend(requestedBackend, forEngine: engine, forExecutablePath: executablePath)
+        // If Graphics is Auto and Steam is already running in this bottle on a compatible backend
+        // (e.g. D3DMetal/Mullion running a DX11 game like Descenders, or DXMT/DXVK running another DX11 game),
+        // keep Steam's live backend instead of killing Steam to switch layers.
+        if requestedBackend == .auto,
+           findSteamCEFDirectory(in: bottle) != nil,
+           isSteamClientRunning(),
+           let oldData = try? Data(contentsOf: bottle.deployedLayerManifestURL),
+           let old = try? JSONDecoder().decode(DeployedLayerManifest.self, from: oldData),
+           old.engineID == engine.id,
+           old.backend != backend,
+           isBackendAvailable(old.backend) {
+            let activeSupportsRequested: Bool = {
+                switch old.backend {
+                case .d3dmetal, .mullion:
+                    return true // D3DMetal and Mullion support DX10, DX11, and DX12
+                case .dxmt, .dxvk:
+                    return backend == .dxmt || backend == .dxvk || backend == .wined3d
+                default:
+                    return false
+                }
+            }()
+            if activeSupportsRequested {
+                log(.info, "Keeping active Steam session on \(old.backend.displayName) instead of restarting Steam to switch to \(backend.displayName).")
+                backend = old.backend
+            }
+        } else if requestedBackend == .auto {
             log(.info, "Graphics Auto selected \(backend.displayName) for \(engine.name) (isolated per-bottle)")
         } else if requestedBackend == .d3dmetal && !supportsD3DMetal(engine: engine) {
             log(.warning, "D3DMetal may crash on \(engine.name); use Sikarugir Wine 10.0, WineCX 24, or GPTK 3.0 Wine.")
@@ -1055,6 +1080,30 @@ final class GraphicsLayerManager {
             }
         }
         return nil
+    }
+
+    func findSteamExecutable(in bottle: Bottle) -> URL? {
+        let fm = FileManager.default
+        let candidates = [
+            bottle.driveCURL.appendingPathComponent("Program Files (x86)/Steam/steam.exe"),
+            bottle.driveCURL.appendingPathComponent("Program Files/Steam/steam.exe")
+        ]
+        return candidates.first { fm.fileExists(atPath: $0.path) }
+    }
+
+    func isSteamClientRunning() -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", "steam\\.exe"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Helpers
