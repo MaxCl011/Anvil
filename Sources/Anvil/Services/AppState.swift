@@ -1145,6 +1145,26 @@ final class AppState: ObservableObject {
         guard let engine = engine(for: updated) else { return }
         let currentSettings = settings
 
+        if let old,
+           old.graphicsBackend != updated.graphicsBackend
+            || old.syncMode != updated.syncMode
+            || old.metalFX != updated.metalFX {
+            BottleManager.shared.clearPrewarmCache(for: updated.id)
+            if old.graphicsBackend != updated.graphicsBackend || old.syncMode != updated.syncMode {
+                Task {
+                    await BottleManager.shared.killWineServer(
+                        bottle: updated,
+                        engine: engine,
+                        settings: currentSettings,
+                        log: { level, msg in
+                            Task { @MainActor in self.appendLog(source: updated.name, level: level, message: msg) }
+                        }
+                    )
+                    await self.refreshRunningAppsStatus()
+                }
+            }
+        }
+
         if let old, old.windowsVersion != updated.windowsVersion {
             Task {
                 try? await BottleManager.shared.applyWindowsVersion(

@@ -139,10 +139,10 @@ enum GameProfileDatabase {
             recommendMetalFX: true,
             recommendMetal4: true,
             recommendAVX: true,
-            defaultArgs: "",
+            defaultArgs: "-saferender",
             extraEnv: [:],
             recommendedVerbs: ["vcrun2022"],
-            notes: "UE5 DX12 — D3DMetal 4 + DLSS → MetalFX Frame Generation recommended."
+            notes: "UE5 DX12 — Launches with -saferender and disables crashing FSR 3 Optical Flow Frame Generation on D3DMetal / Mullion."
         ),
         GameCompatProfile(
             id: "god-of-war",

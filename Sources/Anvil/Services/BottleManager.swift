@@ -360,10 +360,11 @@ final class BottleManager {
         let regBody: String?
 
         if runtime.steamCEFIsolationActive {
-            desiredStamp = "metal-cef-dxvk-native"
+            desiredStamp = "metal-cef-dxvk-native-v2"
             // Clear global d3d11/d3d12/dxgi overrides so ALL games load the bottle's full builtin
             // D3DMetal / Mullion / DXMT DLLs from `.anvil-engine-<backend>/lib/wine/x86_64-windows/`,
-            // while ONLY `steamwebhelper.exe` loads native DXVK d3d11/d3d10core/dxgi from `cef.win64/`.
+            // while ONLY `steamwebhelper.exe` loads native DXVK d3d11/d3d10core/dxgi from `cef.win64/`
+            // and disables D3D12 + NVAPI (D3DMetal's nvapi64.so conflicts with DXVK dxgi.dll in CEF).
             regBody = """
             Windows Registry Editor Version 5.00\r
             \r
@@ -378,8 +379,12 @@ final class BottleManager {
             "d3d11"="native"\r
             "d3d10core"="native"\r
             "dxgi"="native"\r
-            "d3d12"="disabled"\r
-            "d3d12core"="disabled"\r
+            "d3d12"=""\r
+            "d3d12core"=""\r
+            "nvapi64"=""\r
+            "nvapi"=""\r
+            "nvngx"=""\r
+            "_nvngx"=""\r
             """
         } else if !currentStamp.isEmpty && currentStamp != "default" {
             desiredStamp = "default"
@@ -635,10 +640,12 @@ final class BottleManager {
             log: log
         )
 
-        // Ensure NVIDIA NGX registry path exists once when DLSS -> MetalFX is enabled on D3DMetal or Mullion
+        // Ensure NVIDIA NGX registry path exists when DLSS -> MetalFX is enabled on D3DMetal or Mullion.
+        // Verify system.reg actually contains FullPath (not just a stale marker) since misconfigured runs can clear it.
         if bottle.metalFX && (resolvedBackend == .d3dmetal || resolvedBackend == .mullion) {
-            let ngxMarker = bottle.url.appendingPathComponent(".anvil-ngx-registered")
-            if !FileManager.default.fileExists(atPath: ngxMarker.path) {
+            let systemRegText = (try? String(contentsOf: bottle.url.appendingPathComponent("system.reg"), encoding: .utf8)) ?? ""
+            let hasNGXFullPath = systemRegText.range(of: "\"FullPath\"=\"C:\\\\windows\\\\system32\"", options: .caseInsensitive) != nil
+            if !hasNGXFullPath {
                 _ = try? await ShellRunner.shared.run(
                     executable: runtime.wineBinaryPath,
                     arguments: [
@@ -649,8 +656,18 @@ final class BottleManager {
                     environment: env,
                     useRosetta: true
                 )
-                try? "1".write(to: ngxMarker, atomically: true, encoding: .utf8)
             }
+        }
+
+        // Prevent known Metal translation crashes before Steam or UE5 DX12 games start (e.g. Black Myth: Wukong
+        // FSR 3 Optical Flow Frame Generation passes a 0-byte compute shader that crashes D3DMetal 4.0 and fails
+        // Wave64 shader compilation on Mullion, even when launched from inside Steam without -saferender).
+        if resolvedBackend == .d3dmetal || resolvedBackend == .mullion {
+            sanitizeIncompatibleGameConfigsIfNeeded(
+                for: bottle,
+                executablePath: path,
+                log: log
+            )
         }
 
         let isMSI = effectiveExecutablePath.lowercased().hasSuffix(".msi")
@@ -1005,6 +1022,67 @@ final class BottleManager {
             }
         }
         return false
+    }
+
+    /// Disables game-specific settings that trigger fatal Metal translation crashes on Apple Silicon.
+    /// In particular, Black Myth: Wukong / Benchmark Tool with `("InsertFrame", "1")` initializes AMD FSR 3
+    /// Optical Flow (`FFX_OPTICALFLOW`) on startup, passing a 0-byte compute shader that dereferences NULL in
+    /// D3DMetal (`D3DMStageCache::CompileAndLinkStage`) and fails Wave64 compute compilation on Mullion.
+    private func sanitizeIncompatibleGameConfigsIfNeeded(
+        for bottle: Bottle,
+        executablePath: String,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) {
+        let fm = FileManager.default
+        var candidateINIs: [URL] = []
+
+        // Check Steam installs inside the bottle (covers launching the game from inside Steam too)
+        let steamCommonDirs = [
+            bottle.driveCURL.appendingPathComponent("Program Files (x86)/Steam/steamapps/common", isDirectory: true),
+            bottle.driveCURL.appendingPathComponent("Program Files/Steam/steamapps/common", isDirectory: true)
+        ]
+        for commonDir in steamCommonDirs {
+            guard let dirs = try? fm.contentsOfDirectory(at: commonDir, includingPropertiesForKeys: nil) else { continue }
+            for dir in dirs {
+                let lower = dir.lastPathComponent.lowercased()
+                if lower.contains("wukong") || lower == "b1" {
+                    candidateINIs.append(dir.appendingPathComponent("b1/Saved/Config/Windows/GameUserSettings.ini"))
+                }
+            }
+        }
+
+        // Also check relative to the launched executable if it lives outside Steam
+        let exeURL = URL(fileURLWithPath: executablePath)
+        let lowerExe = exeURL.lastPathComponent.lowercased()
+        if lowerExe == "b1-win64-shipping.exe" || lowerExe == "b1_benchmark.exe" || lowerExe == "b1.exe" {
+            var cursor = exeURL.deletingLastPathComponent()
+            for _ in 0..<4 {
+                candidateINIs.append(cursor.appendingPathComponent("Saved/Config/Windows/GameUserSettings.ini"))
+                candidateINIs.append(cursor.appendingPathComponent("b1/Saved/Config/Windows/GameUserSettings.ini"))
+                cursor = cursor.deletingLastPathComponent()
+            }
+        }
+
+        var seenPaths: Set<String> = []
+        for iniURL in candidateINIs {
+            let stdPath = iniURL.standardizedFileURL.path
+            guard seenPaths.insert(stdPath).inserted,
+                  fm.fileExists(atPath: stdPath),
+                  let content = try? String(contentsOf: iniURL, encoding: .utf8),
+                  content.contains("(\"InsertFrame\", \"1\")") else {
+                continue
+            }
+
+            let patched = content.replacingOccurrences(of: "(\"InsertFrame\", \"1\")", with: "(\"InsertFrame\", \"0\")")
+            if patched != content {
+                do {
+                    try patched.write(to: iniURL, atomically: true, encoding: .utf8)
+                    log(.info, "Disabled Black Myth: Wukong FSR 3 Frame Generation (InsertFrame=0) in GameUserSettings.ini to prevent D3DMetal / Mullion startup crash.")
+                } catch {
+                    log(.warning, "Could not update \(iniURL.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.

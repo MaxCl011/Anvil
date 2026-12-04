@@ -131,6 +131,7 @@ struct Bottle: Identifiable, Codable, Hashable {
     var deployedLayerManifestURL: URL { url.appendingPathComponent(".anvil-layer-manifest.json") }
     var isolatedEngineURL: URL { url.appendingPathComponent(".anvil-engine", isDirectory: true) }
     var dxmtCacheURL: URL { url.appendingPathComponent(".dxmt-cache", isDirectory: true) }
+    var mullionCacheURL: URL { url.appendingPathComponent(".mullion-cache", isDirectory: true) }
 
     init(
         id: UUID = UUID(),

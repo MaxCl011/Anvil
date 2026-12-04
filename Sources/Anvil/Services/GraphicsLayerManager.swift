@@ -500,7 +500,7 @@ final class GraphicsLayerManager {
         let cefTag = steamCEFIsolationActive ? "cef-dxvk-full" : "std"
         let versionStamp: String = {
             switch backend {
-            case .d3dmetal: return "d3dm:\(meta.d3dmetalVersion ?? "local"):\(cefTag)"
+            case .d3dmetal: return "d3dm:\(meta.d3dmetalVersion ?? "local"):\(cefTag):ngx2"
             case .mullion: return "mullion:\(meta.mullionVersion ?? "local"):\(cefTag)"
             case .dxmt: return "dxmt:\(meta.dxmtVersion ?? "local"):\(cefTag)"
             case .dxvk: return "dxvk:\(meta.dxvkVersion ?? "local")"
@@ -641,7 +641,10 @@ final class GraphicsLayerManager {
             if bottle.metalFX && !skipMetalFXForLauncher {
                 env["D3DM_ENABLE_METALFX"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
-                env["D3DM_NVNGX_PATH"] = isolatedRoot.appendingPathComponent("lib/wine/x86_64-windows").path
+                // Do NOT set D3DM_NVNGX_PATH to a macOS Unix path: D3DMetal's DXGIAdapter::nvngxDLLLocation()
+                // parses D3DM_NVNGX_PATH as a Windows path via nt_to_unix_file_name(), and a Unix path fails
+                // lookup and wipes HKLM\Software\NVIDIA Corporation\Global\NGXCore\FullPath.
+                // Leaving it unset lets D3DMetal auto-discover C:\windows\system32\nvngx.dll cleanly.
                 if !reuseStagedDLLs {
                     // Expose nvngx-on-metalfx.dll as nvngx.dll & _nvngx.dll in system32 for Streamline / DLSS discovery
                     let nvngxSrc = d3dmWin64.appendingPathComponent("nvngx-on-metalfx.dll")
@@ -655,10 +658,18 @@ final class GraphicsLayerManager {
                         }
                     }
                 }
-                overrides = overrides.isEmpty ? "nvapi64,nvngx,_nvngx=n,b" : "\(overrides);nvapi64,nvngx,_nvngx=n,b"
+                if !steamCEFIsolationActive {
+                    overrides = overrides.isEmpty ? "nvapi64,nvngx,_nvngx=n,b" : "\(overrides);nvapi64,nvngx,_nvngx=n,b"
+                }
                 log(.info, "DLSS → MetalFX Upscaling & Frame Generation active (D3DM_ENABLE_METALFX=1, NVAPI + NGX staged)")
             } else if bottle.metalFX && skipMetalFXForLauncher {
                 log(.info, "Skipping D3DM_ENABLE_METALFX on store launcher UI to prevent CEF GPU process crashes.")
+            } else if !bottle.metalFX {
+                // Remove any stale nvngx aliases left from an earlier MetalFX-enabled run so NVIDIA Streamline
+                // does not try to initialize nvngx-on-metalfx.dll while D3DM_ENABLE_METALFX is disabled.
+                for stale in ["nvngx.dll", "_nvngx.dll"] {
+                    try? fm.removeItem(at: bottle.system32URL.appendingPathComponent(stale))
+                }
             }
             if !overrides.isEmpty {
                 env["WINEDLLOVERRIDES"] = overrides
@@ -686,6 +697,8 @@ final class GraphicsLayerManager {
                 : "d3d12,d3d12core,d3d11,d3d10core,dxgi,winemetal=n,b"
 
             // Verified Mullion D3D12 env vars
+            try? fm.createDirectory(at: bottle.mullionCacheURL, withIntermediateDirectories: true)
+            env["MULLION_SHADER_CACHE_PATH"] = bottle.mullionCacheURL.path
             env["MULLION_D3D12_METAL4"] = bottle.enableMetal4 ? "1" : "0"
             env["MULLION_D3D12_RAYTRACING"] = bottle.enableDXR ? "1" : "0"
 
@@ -694,7 +707,9 @@ final class GraphicsLayerManager {
             if bottle.metalFX && !skipMetalFXForLauncher {
                 env["MULLION_ENABLE_NVEXT"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
-                overrides += ";nvapi64,nvngx=n,b"
+                if !steamCEFIsolationActive {
+                    overrides += ";nvapi64,nvngx=n,b"
+                }
                 log(.info, "Mullion DLSS → MetalFX active (MULLION_ENABLE_NVEXT=1, NVAPI + NGX staged)")
             }
             env["WINEDLLOVERRIDES"] = overrides
@@ -735,7 +750,9 @@ final class GraphicsLayerManager {
                 // non-DLSS games remain untouched at their default native rendering.
                 env["DXMT_ENABLE_NVEXT"] = "1"
                 env["WINE_ENABLE_NVAPI"] = "1"
-                overrides += ";nvapi64,nvngx=n,b"
+                if !steamCEFIsolationActive {
+                    overrides += ";nvapi64,nvngx=n,b"
+                }
                 log(.info, "DLSS extension enabled for DXMT (DXMT_ENABLE_NVEXT=1 — native DLSS games only)")
             }
             env["WINEDLLOVERRIDES"] = overrides
@@ -929,8 +946,30 @@ final class GraphicsLayerManager {
             if fm.fileExists(atPath: d3dmExt.path) {
                 try? fm.createSymbolicLink(at: isoLib.appendingPathComponent("external"), withDestinationURL: d3dmExt)
             }
-            symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
-            symlinkOverlayFiles(from: d3dmLib.appendingPathComponent("wine/x86_64-unix"), into: isoWine.appendingPathComponent("x86_64-unix"))
+            let d3dmWin64Dir = d3dmLib.appendingPathComponent("wine/x86_64-windows")
+            let d3dmUnix64Dir = d3dmLib.appendingPathComponent("wine/x86_64-unix")
+            let isoWin64 = isoWine.appendingPathComponent("x86_64-windows")
+            let isoUnix64 = isoWine.appendingPathComponent("x86_64-unix")
+            symlinkOverlayFiles(from: d3dmWin64Dir, into: isoWin64)
+            symlinkOverlayFiles(from: d3dmUnix64Dir, into: isoUnix64)
+            // Alias nvngx-on-metalfx.dll/.so as nvngx & _nvngx inside the isolated tree so Wine builtin
+            // lookups (especially under Steam CEF isolation) resolve both PE and Unix forwarders cleanly.
+            let nvngxPE = d3dmWin64Dir.appendingPathComponent("nvngx-on-metalfx.dll")
+            if fm.fileExists(atPath: nvngxPE.path) {
+                for alias in ["nvngx.dll", "_nvngx.dll"] {
+                    let dst = isoWin64.appendingPathComponent(alias)
+                    try? fm.removeItem(at: dst)
+                    try? fm.createSymbolicLink(at: dst, withDestinationURL: nvngxPE)
+                }
+            }
+            let nvngxUnix = d3dmUnix64Dir.appendingPathComponent("nvngx-on-metalfx.so")
+            if fm.fileExists(atPath: nvngxUnix.path) {
+                for alias in ["nvngx.so", "_nvngx.so"] {
+                    let dst = isoUnix64.appendingPathComponent(alias)
+                    try? fm.removeItem(at: dst)
+                    try? fm.createSymbolicLink(at: dst, withDestinationURL: nvngxUnix)
+                }
+            }
 
         case .mullion where isMullionInstalled:
             symlinkOverlayFiles(from: AnvilPaths.mullionDir.appendingPathComponent("x86_64-windows"), into: isoWine.appendingPathComponent("x86_64-windows"))
@@ -1076,6 +1115,9 @@ final class GraphicsLayerManager {
             try? pkill.run()
             pkill.waitUntilExit()
         }
+
+        // Wait briefly for the previous wineserver to release its prefix socket before starting the new backend
+        Thread.sleep(forTimeInterval: 0.4)
     }
 
     private func cleanDeployedDLLs(_ manifest: DeployedLayerManifest, in bottle: Bottle, engine: InstalledEngine) {
