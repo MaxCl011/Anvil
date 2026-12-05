@@ -733,16 +733,15 @@ final class BottleManager {
         // Keep wineserver warm for 3 minutes after exit so subsequent game launches are near-instant
         ensureWarmWineserver(wineserverPath: runtime.wineserverPath, environment: env, persistSeconds: 180)
 
-        // Non-Steam OnlineFix releases (OnlineFix64.dll / OnlineFix.ini) require a live Steam client inside
-        // the same bottle (Spacewar IPC). If Steam is installed in this bottle and not running yet, start it
-        // silently in the background on the same Wine runtime so the game doesn't fail with "Steam is not launched".
+        // Non-Steam OnlineFix releases (OnlineFix64.dll / OnlineFix.ini) require a live, logged-in Steam client
+        // inside the same bottle (Spacewar IPC + IClientBilling). Always verify Steam is running AND has completed
+        // login — starting it silently if needed, or waiting if it is still mid-boot.
         let targetExeLower = URL(fileURLWithPath: effectiveExecutablePath).lastPathComponent.lowercased()
         if steamLaunch == nil,
            targetExeLower != "steam.exe",
            requiresRunningSteamClient(forExecutablePath: path),
-           let steamExe = GraphicsLayerManager.shared.findSteamExecutable(in: bottle),
-           !GraphicsLayerManager.shared.isSteamClientRunning() {
-            await startSteamInBackgroundForOnlineFix(
+           let steamExe = GraphicsLayerManager.shared.findSteamExecutable(in: bottle) {
+            await ensureSteamLoggedInForOnlineFix(
                 steamExe: steamExe,
                 runtime: runtime,
                 environment: steamBackgroundEnv,
@@ -1121,73 +1120,195 @@ final class BottleManager {
         return items.contains { markers.contains($0.lowercased()) }
     }
 
-    private func startSteamInBackgroundForOnlineFix(
+    /// Returns the elapsed runtime (in seconds) of the newest running `steam.exe` process, or nil if not running.
+    private func steamProcessElapsedSeconds() -> TimeInterval? {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axo", "etime=,args="]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+
+        var minElapsed: TimeInterval? = nil
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.lowercased().contains("steam.exe"),
+                  !line.lowercased().contains("steamwebhelper") else { continue }
+            guard let firstSpace = line.firstIndex(where: \.isWhitespace) else { continue }
+            let etimeStr = String(line[..<firstSpace])
+            if let secs = Self.parsePsElapsedSeconds(etimeStr) {
+                if let current = minElapsed {
+                    minElapsed = min(current, secs)
+                } else {
+                    minElapsed = secs
+                }
+            }
+        }
+        return minElapsed
+    }
+
+    private static func parsePsElapsedSeconds(_ raw: String) -> TimeInterval? {
+        // Formats: MM:SS, HH:MM:SS, D-HH:MM:SS
+        var days = 0
+        var timePart = raw
+        if let dash = raw.firstIndex(of: "-") {
+            days = Int(raw[..<dash]) ?? 0
+            timePart = String(raw[raw.index(after: dash)...])
+        }
+        let comps = timePart.split(separator: ":").compactMap { Int($0) }
+        switch comps.count {
+        case 2:
+            return TimeInterval(days * 86400 + comps[0] * 60 + comps[1])
+        case 3:
+            return TimeInterval(days * 86400 + comps[0] * 3600 + comps[1] * 60 + comps[2])
+        default:
+            return nil
+        }
+    }
+
+    /// Checks the latest session in `Steam/logs/connection_log.txt` to determine whether Steam has
+    /// finished logging in (and hasn't since logged off or disconnected).
+    private func isSteamSessionLoggedIn(connectionLogURL: URL) -> Bool {
+        // Verify connection_log.txt was actually written by the currently running steam.exe
+        // (guards against a stale log left behind by a previously SIGKILL'd Steam session).
+        if let elapsed = steamProcessElapsedSeconds(),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: connectionLogURL.path),
+           let modDate = attrs[.modificationDate] as? Date {
+            let steamStartedAt = Date().addingTimeInterval(-elapsed)
+            if modDate.addingTimeInterval(2.0) < steamStartedAt {
+                return false
+            }
+        }
+
+        guard let fh = try? FileHandle(forReadingFrom: connectionLogURL) else { return false }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return false }
+        let tailLen: UInt64 = min(fileSize, 32 * 1024)
+        try? fh.seek(toOffset: fileSize - tailLen)
+        guard let data = try? fh.readToEnd(),
+              let text = String(data: data, encoding: .utf8) else { return false }
+
+        // Scope strictly to the most recent Steam startup session
+        let sessionText: String
+        if let lastStart = text.range(of: "Client version:", options: .backwards) {
+            sessionText = String(text[lastStart.lowerBound...])
+        } else {
+            sessionText = text
+        }
+
+        guard let lastLoggedOn = sessionText.range(
+            of: "RecvMsgClientLogOnResponse() : processing complete",
+            options: .backwards
+        ) else {
+            return false
+        }
+
+        let disconnectMarkers = ["Log session ended", "LogOff()", "ConnectionDisconnected("]
+        for marker in disconnectMarkers {
+            if let lastDisc = sessionText.range(of: marker, options: .backwards),
+               lastDisc.lowerBound > lastLoggedOn.lowerBound {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func ensureSteamLoggedInForOnlineFix(
         steamExe: URL,
         runtime: PreparedBottleRuntime,
         environment: [String: String],
         log: @escaping @Sendable (LogLevel, String) -> Void
     ) async {
-        log(.info, "Detected OnlineFix runtime — starting Steam silently in the background and waiting for Steam login…")
         let steamDir = steamExe.deletingLastPathComponent()
         let connectionLogURL = steamDir.appendingPathComponent("logs/connection_log.txt")
-        let initialLogSize: UInt64 = (try? FileManager.default.attributesOfItem(atPath: connectionLogURL.path)[.size] as? UInt64) ?? 0
+        let alreadyRunning = GraphicsLayerManager.shared.isSteamClientRunning()
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
-        proc.arguments = ["-x86_64", runtime.wineBinaryPath, steamExe.path, "-no-cef-sandbox", "-silent"]
-        proc.environment = environment
-        proc.currentDirectoryURL = steamDir
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            log(.warning, "Could not auto-start Steam for OnlineFix: \(error.localizedDescription)")
+        // Fast-path: Steam is already running AND its current session is already logged in
+        if alreadyRunning && isSteamSessionLoggedIn(connectionLogURL: connectionLogURL) {
+            log(.info, "Steam is already logged in — launching OnlineFix game immediately.")
             return
         }
 
-        // Wait up to 30s for Steam to complete login so IClientBilling / SteamClient IPC interfaces are ready.
-        // Watching newly appended bytes in Steam/logs/connection_log.txt catches the exact moment login completes.
-        let deadline = Date().addingTimeInterval(30)
-        var webhelperSeenAt: Date? = nil
-        while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+        let initialLogSize: UInt64 = (try? FileManager.default.attributesOfItem(atPath: connectionLogURL.path)[.size] as? UInt64) ?? 0
+        let startedFreshSteam: Bool
 
-            if let fh = try? FileHandle(forReadingFrom: connectionLogURL) {
-                defer { try? fh.close() }
-                let fileSize = (try? fh.seekToEnd()) ?? 0
-                let readOffset = fileSize >= initialLogSize ? initialLogSize : 0
-                try? fh.seek(toOffset: readOffset)
-                if let deltaData = try? fh.readToEnd(),
-                   let deltaText = String(data: deltaData, encoding: .utf8),
-                   deltaText.contains("RecvMsgClientLogOnResponse() : processing complete")
-                    || deltaText.contains("[Logged On,") {
-                    // Allow Steam client interfaces (including IClientBilling) to finish publishing
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    log(.info, "Steam background client logged in — launching game.")
-                    return
-                }
-            }
-
-            if webhelperSeenAt == nil {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                p.arguments = ["-if", "steamwebhelper\\.exe"]
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                if (try? p.run()) != nil {
-                    p.waitUntilExit()
-                    if p.terminationStatus == 0 {
-                        webhelperSeenAt = Date()
-                    }
-                }
-            } else if let seen = webhelperSeenAt, Date().timeIntervalSince(seen) >= 14 {
-                // Offline-mode fallback if connection_log.txt never logs an online CM logon
-                log(.info, "Steam background client ready — launching game.")
+        if alreadyRunning {
+            startedFreshSteam = false
+            log(.info, "Steam is still signing in — waiting for Steam login to complete before launching game…")
+        } else {
+            startedFreshSteam = true
+            log(.info, "Detected OnlineFix runtime — starting Steam silently and waiting for Steam login (usually ~25s on cold start)…")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
+            proc.arguments = ["-x86_64", runtime.wineBinaryPath, steamExe.path, "-no-cef-sandbox", "-silent"]
+            proc.environment = environment
+            proc.currentDirectoryURL = steamDir
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                log(.warning, "Could not auto-start Steam for OnlineFix: \(error.localizedDescription)")
                 return
             }
         }
+
+        // Steam routinely pauses ~20s between SetSteamID and LogOn() during cold Wine boot (~26-28s total).
+        // Wait up to 60s for the actual login completion so IClientBilling is guaranteed to be published.
+        let startTime = Date()
+        let deadline = startTime.addingTimeInterval(60)
+        var offlineDetectedAt: Date? = nil
+
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+
+            // Bail early if steam.exe exited unexpectedly after giving it a few seconds to spawn
+            if Date().timeIntervalSince(startTime) > 5,
+               !GraphicsLayerManager.shared.isSteamClientRunning() {
+                log(.warning, "Steam exited before finishing login; launching game anyway.")
+                return
+            }
+
+            if startedFreshSteam {
+                if let fh = try? FileHandle(forReadingFrom: connectionLogURL) {
+                    defer { try? fh.close() }
+                    let fileSize = (try? fh.seekToEnd()) ?? 0
+                    let readOffset = fileSize >= initialLogSize ? initialLogSize : 0
+                    try? fh.seek(toOffset: readOffset)
+                    if let deltaData = try? fh.readToEnd(),
+                       let deltaText = String(data: deltaData, encoding: .utf8) {
+                        if deltaText.contains("RecvMsgClientLogOnResponse() : processing complete") {
+                            // Give steamclient64.dll 2s to publish IClientBilling & ActiveProcess
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            log(.info, "Steam logged in and ready — launching game.")
+                            return
+                        }
+                        if offlineDetectedAt == nil,
+                           (deltaText.contains("result=Offline") || deltaText.contains("No Internet") || deltaText.contains("Offline Mode")) {
+                            offlineDetectedAt = Date()
+                        }
+                    }
+                }
+            } else if isSteamSessionLoggedIn(connectionLogURL: connectionLogURL) {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                log(.info, "Steam finished signing in — launching game.")
+                return
+            }
+
+            // If Steam explicitly reported offline mode, give it 10s to finish offline init and proceed
+            if let offlineAt = offlineDetectedAt, Date().timeIntervalSince(offlineAt) >= 10 {
+                log(.info, "Steam started in offline mode — launching game.")
+                return
+            }
+        }
+
+        log(.warning, "Timed out waiting 60s for Steam login — launching game anyway.")
     }
 
     /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.
