@@ -1633,6 +1633,11 @@ final class AppState: ObservableObject {
                         bottles[idx].pinnedPrograms.append(pinned)
                         saveBottles()
                     }
+                    // Steam installs silently via `/S`, so launch it automatically with Anvil's `-no-cef-sandbox`
+                    // + bootstrap update auto-relaunch handling so the user goes straight to Steam's update & login UI.
+                    if recipe.id == "steam" {
+                        runExecutable(at: pinned.executablePath, arguments: pinned.arguments, in: bottles[idx], program: pinned)
+                    }
                 }
             } catch {
                 appendLog(source: recipe.name, level: .stderr, message: error.localizedDescription)

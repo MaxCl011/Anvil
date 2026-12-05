@@ -27,14 +27,35 @@ final class LauncherInstaller {
         }
 
         progress("Running \(recipe.name) installer in '\(bottle.name)'…", nil)
-        let result = try await BottleManager.shared.runExecutable(
+        // Steam's official NSIS installer supports `/S` for a clean ~3s silent install that drops steam.exe
+        // without auto-launching an unflagged bootstrapper (which lacks `-no-cef-sandbox` and stalls after its first self-update).
+        let installerArgs: [String] = (recipe.id == "steam") ? ["/S"] : []
+        var result = try await BottleManager.shared.runExecutable(
             path: installerURL.path,
-            arguments: [],
+            arguments: installerArgs,
             bottle: bottle,
             engine: engine,
             settings: settings,
             log: log
         )
+
+        let fm = FileManager.default
+        if recipe.id == "steam" {
+            let steamInstalled = recipe.expectedExeSubpaths.contains {
+                fm.fileExists(atPath: bottle.driveCURL.appendingPathComponent($0).path)
+            }
+            if !steamInstalled {
+                log(.warning, "Silent Steam install did not produce steam.exe — falling back to interactive installer.")
+                result = try await BottleManager.shared.runExecutable(
+                    path: installerURL.path,
+                    arguments: [],
+                    bottle: bottle,
+                    engine: engine,
+                    settings: settings,
+                    log: log
+                )
+            }
+        }
 
         if result.exitCode != 0 {
             log(.warning, "\(recipe.name) installer exited with status \(result.exitCode).")
@@ -43,7 +64,6 @@ final class LauncherInstaller {
         }
 
         // Auto-detect the installed launcher executable so we can pin it automatically
-        let fm = FileManager.default
         for subpath in recipe.expectedExeSubpaths {
             let candidate = bottle.driveCURL.appendingPathComponent(subpath)
             if fm.fileExists(atPath: candidate.path) {

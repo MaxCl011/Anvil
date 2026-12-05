@@ -642,7 +642,8 @@ final class GraphicsLayerManager {
 
             // When Steam CEF isolation is active, d3d11/d3d12/d3d12core/dxgi overrides live in Wine's
             // HKCU\Software\Wine\DllOverrides so AppDefaults\steamwebhelper.exe\DllOverrides isolates Steam's UI on DXVK.
-            var overrides = steamCEFIsolationActive ? "" : "d3d11,d3d12,d3d12core,dxgi=n,b"
+            // Always force vulkan-1=b so Wine's builtin winevulkan is used instead of bundled Windows vulkan-1.dll (e.g. Steam cef.win64/vulkan-1.dll).
+            var overrides = steamCEFIsolationActive ? "vulkan-1=b" : "d3d11,d3d12,d3d12core,dxgi=n,b;vulkan-1=b"
 
             // Verified D3DMetal 4.0 env vars
             if bottle.enableMetal4 {
@@ -717,9 +718,10 @@ final class GraphicsLayerManager {
 
             // When Steam CEF isolation is active, d3d11/d3d10core/dxgi/d3d12/d3d12core overrides live in Wine's
             // HKCU\Software\Wine\DllOverrides so AppDefaults\steamwebhelper.exe\DllOverrides can override them per-process.
+            // Always force vulkan-1=b so Steam's bundled Windows cef.win64/vulkan-1.dll never shadows Wine's builtin winevulkan.
             var overrides = steamCEFIsolationActive
-                ? "winemetal=n,b"
-                : "d3d12,d3d12core,d3d11,d3d10core,dxgi,winemetal=n,b"
+                ? "winemetal=n,b;vulkan-1=b"
+                : "d3d12,d3d12core,d3d11,d3d10core,dxgi,winemetal=n,b;vulkan-1=b"
 
             // Verified Mullion D3D12 env vars
             try? fm.createDirectory(at: bottle.mullionCacheURL, withIntermediateDirectories: true)
@@ -760,9 +762,10 @@ final class GraphicsLayerManager {
             }
 
             // CRITICAL: Force Wine to load DXMT's native Metal DLLs instead of falling back to stock WineD3D!
+            // Always force vulkan-1=b so Steam's bundled Windows cef.win64/vulkan-1.dll never shadows Wine's builtin winevulkan.
             var overrides = steamCEFIsolationActive
-                ? "winemetal=n,b"
-                : "d3d11,d3d10core,dxgi,winemetal=n,b"
+                ? "winemetal=n,b;vulkan-1=b"
+                : "d3d11,d3d10core,dxgi,winemetal=n,b;vulkan-1=b"
 
             // Persistent per-bottle DXMT Metal shader cache (eliminates "Failed to set Metal cache path")
             try? fm.createDirectory(at: bottle.dxmtCacheURL, withIntermediateDirectories: true)
@@ -801,10 +804,11 @@ final class GraphicsLayerManager {
             try? fm.createDirectory(at: dxvkCacheURL, withIntermediateDirectories: true)
             // macOS DXVK repacks omit dxgi.dll so Wine's builtin dxgi is used; force dxgi=b when not shipped by DXVK
             // so stray native dxgi.dll files (e.g. from DXMT or CrossOver) cannot hijack DXVK swapchains.
+            // Always force vulkan-1=b so bundled Windows vulkan-1.dll (e.g. Steam cef.win64/vulkan-1.dll) cannot crash DXVK.
             let dxvkShipsDXGI = fm.fileExists(atPath: src64.appendingPathComponent("dxgi.dll").path)
             env["WINEDLLOVERRIDES"] = dxvkShipsDXGI
-                ? "d3d11,d3d10core,dxgi=n,b"
-                : "d3d11,d3d10core=n,b;dxgi=b"
+                ? "d3d11,d3d10core,dxgi=n,b;vulkan-1=b"
+                : "d3d11,d3d10core=n,b;dxgi,vulkan-1=b"
             env["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
             env["DXVK_STATE_CACHE_PATH"] = dxvkCacheURL.path
             env["DXVK_LOG_LEVEL"] = "none"

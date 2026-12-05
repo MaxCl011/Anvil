@@ -360,11 +360,13 @@ final class BottleManager {
         let regBody: String?
 
         if runtime.steamCEFIsolationActive {
-            desiredStamp = "metal-cef-dxvk-native-v2"
+            desiredStamp = "metal-cef-dxvk-native-v3"
             // Clear global d3d11/d3d12/dxgi overrides so ALL games load the bottle's full builtin
             // D3DMetal / Mullion / DXMT DLLs from `.anvil-engine-<backend>/lib/wine/x86_64-windows/`,
-            // while ONLY `steamwebhelper.exe` loads native DXVK d3d11/d3d10core/dxgi from `cef.win64/`
-            // and disables D3D12 + NVAPI (D3DMetal's nvapi64.so conflicts with DXVK dxgi.dll in CEF).
+            // while ONLY `steamwebhelper.exe` loads native DXVK d3d11/d3d10core/dxgi from `cef.win64/`,
+            // forces Wine builtin `vulkan-1` (Valve ships a native Windows cef.win64/vulkan-1.dll that
+            // crashes on a NULL ICD pointer under Sikarugir Wine 10.0 when DXVK loads it), and disables
+            // D3D12 + NVAPI (D3DMetal's nvapi64.so conflicts with DXVK dxgi.dll in CEF).
             regBody = """
             Windows Registry Editor Version 5.00\r
             \r
@@ -379,6 +381,7 @@ final class BottleManager {
             "d3d11"="native"\r
             "d3d10core"="native"\r
             "dxgi"="native"\r
+            "vulkan-1"="builtin"\r
             "d3d12"=""\r
             "d3d12core"=""\r
             "nvapi64"=""\r
@@ -559,6 +562,32 @@ final class BottleManager {
         engine: InstalledEngine,
         settings: AppSettings,
         program: ProgramProfile? = nil,
+        onSpawned: (@Sendable (Int32) -> Void)? = nil,
+        log: @escaping @Sendable (LogLevel, String) -> Void
+    ) async throws -> CommandResult {
+        return try await runExecutableInternal(
+            path: path,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            bottle: bottle,
+            engine: engine,
+            settings: settings,
+            program: program,
+            steamBootstrapRetriesRemaining: 2,
+            onSpawned: onSpawned,
+            log: log
+        )
+    }
+
+    private func runExecutableInternal(
+        path: String,
+        arguments: [String] = [],
+        workingDirectory: URL? = nil,
+        bottle: Bottle,
+        engine: InstalledEngine,
+        settings: AppSettings,
+        program: ProgramProfile? = nil,
+        steamBootstrapRetriesRemaining: Int,
         onSpawned: (@Sendable (Int32) -> Void)? = nil,
         log: @escaping @Sendable (LogLevel, String) -> Void
     ) async throws -> CommandResult {
@@ -765,6 +794,14 @@ final class BottleManager {
         let backendLabel = activeBackend == .auto ? "Auto→\(resolvedBackend.shortBadge)" : resolvedBackend.shortBadge
         log(.command, "[\(bottle.name) | \(backendLabel) | \(bottle.syncMode.rawValue)] \(wineArgs.joined(separator: " "))")
 
+        let isDirectSteamLaunch = (targetExeLower == "steam.exe")
+        let steamBootstrapLogURL = isDirectSteamLaunch
+            ? URL(fileURLWithPath: effectiveExecutablePath).deletingLastPathComponent().appendingPathComponent("logs/bootstrap_log.txt")
+            : nil
+        let initialBootstrapLogSize: UInt64 = steamBootstrapLogURL.flatMap {
+            (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? UInt64)
+        } ?? 0
+
         let result = try await ShellRunner.shared.run(
             executable: runtime.wineBinaryPath,
             arguments: wineArgs,
@@ -784,10 +821,52 @@ final class BottleManager {
             }
         )
 
+        // Steam's initial 32-bit -> 64-bit self-updater frequently writes "Update complete, launching Steam..."
+        // and exits under Wine without the newly extracted steam.exe surviving the handoff.
+        // Detect that cleanly and re-launch Steam automatically (which also stages DXVK CEF isolation once cef.win64 appears).
+        if isDirectSteamLaunch,
+           steamBootstrapRetriesRemaining > 0,
+           let bootstrapURL = steamBootstrapLogURL,
+           didSteamExitAfterBootstrapUpdate(logURL: bootstrapURL, previousSize: initialBootstrapLogSize) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !GraphicsLayerManager.shared.isSteamClientRunning() {
+                log(.info, "Steam finished downloading a client update and exited — relaunching Steam automatically…")
+                return try await runExecutableInternal(
+                    path: path,
+                    arguments: arguments,
+                    workingDirectory: workingDirectory,
+                    bottle: bottle,
+                    engine: engine,
+                    settings: settings,
+                    program: program,
+                    steamBootstrapRetriesRemaining: steamBootstrapRetriesRemaining - 1,
+                    onSpawned: onSpawned,
+                    log: log
+                )
+            }
+        }
+
         for hint in GameDiagnostics.analyzeLaunchOutput(stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode) {
             log(.warning, hint)
         }
         return result
+    }
+
+    private func didSteamExitAfterBootstrapUpdate(logURL: URL, previousSize: UInt64) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: logURL) else { return false }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return false }
+        // Only inspect text written during this launch (or last 4 KB if log rotated)
+        let startOffset: UInt64 = (fileSize > previousSize)
+            ? max(previousSize, fileSize > 8192 ? fileSize - 8192 : 0)
+            : (fileSize > 4096 ? fileSize - 4096 : 0)
+        guard fileSize != previousSize else { return false }
+        try? fh.seek(toOffset: startOffset)
+        guard let data = try? fh.readToEnd(),
+              let delta = String(data: data, encoding: .utf8) else { return false }
+        return delta.contains("Update complete, launching Steam")
+            || delta.contains("Installing update...")
     }
 
     func runWineUtility(
@@ -1259,10 +1338,11 @@ final class BottleManager {
             }
         }
 
-        // Steam routinely pauses ~20s between SetSteamID and LogOn() during cold Wine boot (~26-28s total).
-        // Wait up to 60s for the actual login completion so IClientBilling is guaranteed to be published.
+        // Steam routinely pauses ~20s between SetSteamID and LogOn() during cold Wine boot (~26-28s total,
+        // or ~35-45s if verifying executable checksums after a Force Quit).
+        // Wait up to 75s for the actual login completion so IClientBilling is guaranteed to be published.
         let startTime = Date()
-        let deadline = startTime.addingTimeInterval(60)
+        let deadline = startTime.addingTimeInterval(75)
         var offlineDetectedAt: Date? = nil
 
         while Date() < deadline {
@@ -1308,7 +1388,7 @@ final class BottleManager {
             }
         }
 
-        log(.warning, "Timed out waiting 60s for Steam login — launching game anyway.")
+        log(.warning, "Timed out waiting 75s for Steam login — launching game anyway (if you see an IClientBilling error, open Steam once and make sure 'Remember my password' is checked).")
     }
 
     /// Detects proxy/mod/shim DLLs next to a game executable (and optional `dlllist.txt`) so Wine loads them as native,builtin.
@@ -1319,9 +1399,9 @@ final class BottleManager {
         guard fm.fileExists(atPath: dir.path),
               let items = try? fm.contentsOfDirectory(atPath: dir.path) else { return nil }
 
-        // Protected graphics DLLs managed by D3DMetal / DXMT / DXVK
+        // Protected graphics DLLs managed by D3DMetal / Mullion / DXMT / DXVK / Wine builtin Vulkan
         let protectedGraphics: Set<String> = [
-            "d3d11", "d3d12", "d3d12core", "d3d10", "d3d10core", "dxgi", "winemetal"
+            "d3d11", "d3d12", "d3d12core", "d3d10", "d3d10core", "dxgi", "winemetal", "vulkan-1"
         ]
 
         // Common Windows proxy/mod/shim DLLs that Wine otherwise satisfies with builtins
